@@ -1,5 +1,7 @@
 #pragma once
 
+#include "emu_api.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -56,6 +58,17 @@ const wchar_t* self_dll_name();
 bool has_hwid_seed();
 uint32_t hwid_seed();
 bool ini_loaded();
+
+// Runtime control surface handed to the module through orion::emu_api. The flag
+// table is the same one emu.ini parses, so a name accepted here is a name
+// accepted there.
+size_t flag_count();
+const orion::emu_api::FlagInfo* flag_table();
+bool flag_get(uint32_t mask);
+void flag_assign(uint32_t mask, bool value);
+// Accepts a hex seed or a profile name exactly like emu.ini hwid_seed.
+// Returns 1 when stored, -1 when the string is empty, too long or not UTF-8.
+int seed_set(const char* profile);
 
 // Exposed for unit tests
 bool parse_bool_str(const wchar_t* buf, size_t len, bool& out);

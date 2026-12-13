@@ -527,27 +527,8 @@ const char* eval_status(const Stats& st_det, const violation::Snapshot& vs) {
     return "CLEAN";
 }
 
-void write_status(const char* stage, uint32_t code, const char* detail) {
-    if (!config::status_file()) return;
-
-    wchar_t path[MAX_PATH]{};
-    size_t dlen = 0;
-    const wchar_t* d = state::dir(dlen);
-    if (d && dlen > 0) {
-        swprintf_s(path, L"%.*s\\emu_status.txt", static_cast<int>(dlen), d);
-    } else {
-        wchar_t tmp[MAX_PATH]{};
-        DWORD tlen = GetTempPathW(MAX_PATH, tmp);
-        if (tlen == 0 || tlen >= MAX_PATH) return;
-        while (tlen > 0 && tmp[tlen - 1] == L'\\')
-            --tlen;
-        swprintf_s(path, L"%.*s\\emu_status.txt", static_cast<int>(tlen), tmp);
-    }
-
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (!h || h == INVALID_HANDLE_VALUE) return;
-
+namespace {
+int format_status(char* out, size_t cap, const char* stage, uint32_t code, const char* detail) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
@@ -564,9 +545,8 @@ void write_status(const char* stage, uint32_t code, const char* detail) {
     services::coverage(svc_mask, svc_hits);
     const char* v_stat = eval_status(st_det, vs);
 
-    char buf[2048]{};
-    int n = std::snprintf(
-        buf, sizeof(buf),
+    return std::snprintf(
+        out, cap,
         "RobloxPlayerBeta Emulator Status\r\n"
         "================================\r\n"
         "Time     : %04u-%02u-%02u %02u:%02u:%02u\r\n"
@@ -590,6 +570,32 @@ void write_status(const char* stage, uint32_t code, const char* detail) {
         vs.state_mode, vs.ping_mask, vs.lua_flags[0], vs.lua_flags[1], vs.fixes_applied, st_det.total, st_det.self_seen,
         st_det.debug_checks, st_det.mem_scans, st_det.mod_enums, st_det.thread_stack, st_det.timing_probes,
         st_det.hwid_reads);
+}
+} // namespace
+
+void write_status(const char* stage, uint32_t code, const char* detail) {
+    if (!config::status_file()) return;
+
+    wchar_t path[MAX_PATH]{};
+    size_t dlen = 0;
+    const wchar_t* d = state::dir(dlen);
+    if (d && dlen > 0) {
+        swprintf_s(path, L"%.*s\\emu_status.txt", static_cast<int>(dlen), d);
+    } else {
+        wchar_t tmp[MAX_PATH]{};
+        DWORD tlen = GetTempPathW(MAX_PATH, tmp);
+        if (tlen == 0 || tlen >= MAX_PATH) return;
+        while (tlen > 0 && tmp[tlen - 1] == L'\\')
+            --tlen;
+        swprintf_s(path, L"%.*s\\emu_status.txt", static_cast<int>(tlen), tmp);
+    }
+
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+
+    char buf[2048]{};
+    int n = format_status(buf, sizeof(buf), stage, code, detail);
     if (n > 0) {
         size_t len = std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1);
         write_all(h, buf, len);
@@ -597,8 +603,19 @@ void write_status(const char* stage, uint32_t code, const char* detail) {
     CloseHandle(h);
 }
 
-std::atomic<int> g_console_started{0};
-std::atomic<bool> g_console_stop{false};
+int status_text(char* out, size_t cap) {
+    if (!out || cap < 2) return -1;
+    int n = format_status(out, cap, "OK", 0, "runtime snapshot");
+    if (n <= 0 || static_cast<size_t>(n) >= cap) {
+        out[0] = '\0';
+        return -1;
+    }
+    return n;
+}
+
+const char* module_status() {
+    return g_mod_status;
+}
 
 struct AtomicStats {
     std::atomic<uint32_t> total{0};
@@ -787,7 +804,7 @@ void render_console(HANDLE con_out, const char* notice) {
         "              time: %u | hwid: %u | rate_drop: %u\r\n"
         "  [last]      %s/%s/%s (rva=0x%llX)\r\n"
         "\r\n"
-        "  [R] Refresh   [S] Save emu_status.txt   [Q] Close Console\r\n"
+        "  [R] Refresh   [S] Save emu_status.txt   [Q] Hide Console\r\n"
         "%s%s",
         profile::CLIENT_BUILD, GetCurrentProcessId(), static_cast<unsigned long long>(up_s), user, disp, uid,
         state::seed(), seed_mode, config::rand_hwid() ? "on" : "off", config::rand_id() ? "on" : "off",
@@ -806,12 +823,19 @@ void render_console(HANDLE con_out, const char* notice) {
     }
 }
 
+namespace {
+// The console is allocated on first request and then kept for the life of the
+// process: hiding shows/hides the existing window instead of tearing the console
+// down, so open/close from a script cannot race a dying render thread.
+std::atomic<bool> g_console_stop{false};
+std::atomic<bool> g_console_visible{false};
+std::atomic<bool> g_console_thread_up{false};
+HANDLE g_console_thread = nullptr;
+SRWLOCK g_console_lock = SRWLOCK_INIT;
+} // namespace
+
 DWORD WINAPI console_thread(LPVOID) {
     state::add_hidden_tid(GetCurrentThreadId());
-    if (!GetConsoleWindow()) {
-        AllocConsole();
-    }
-    SetConsoleTitleW(L"ezanism on discord");
     HANDLE con_out = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_EXISTING, 0, nullptr);
     HANDLE con_in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -828,10 +852,19 @@ DWORD WINAPI console_thread(LPVOID) {
 
     const char* notice = "";
     while (!g_console_stop.load(std::memory_order_acquire)) {
+        if (!g_console_visible.load(std::memory_order_acquire)) {
+            Sleep(200);
+            continue;
+        }
+
         render_console(con_out, notice);
         notice = "";
 
         for (int i = 0; i < 15 && !g_console_stop.load(std::memory_order_acquire); ++i) {
+            if (!g_console_visible.load(std::memory_order_acquire)) {
+                i = 15;
+                break;
+            }
             if (con_in != INVALID_HANDLE_VALUE) {
                 DWORD avail = 0;
                 while (GetNumberOfConsoleInputEvents(con_in, &avail) && avail > 0) {
@@ -842,7 +875,10 @@ DWORD WINAPI console_thread(LPVOID) {
                         wchar_t ch = rec.Event.KeyEvent.uChar.UnicodeChar;
                         WORD vk = rec.Event.KeyEvent.wVirtualKeyCode;
                         if (ch == L'q' || ch == L'Q' || vk == 'Q') {
-                            g_console_stop.store(true, std::memory_order_release);
+                            g_console_visible.store(false, std::memory_order_release);
+                            HWND win = GetConsoleWindow();
+                            if (win) ShowWindow(win, SW_HIDE);
+                            i = 15;
                             break;
                         }
                         if (ch == L'r' || ch == L'R' || vk == 'R') {
@@ -865,23 +901,74 @@ DWORD WINAPI console_thread(LPVOID) {
 
     if (con_out != INVALID_HANDLE_VALUE) CloseHandle(con_out);
     if (con_in != INVALID_HANDLE_VALUE) CloseHandle(con_in);
-    FreeConsole();
+    g_console_thread_up.store(false, std::memory_order_release);
     return 0;
+}
+
+int console_request(int open) {
+    if (open < 0) {
+        return g_console_visible.load(std::memory_order_acquire) ? 1 : 0;
+    }
+
+    AcquireSRWLockExclusive(&g_console_lock);
+    HWND win = GetConsoleWindow();
+    if (open && !win) {
+        if (!AllocConsole()) {
+            ReleaseSRWLockExclusive(&g_console_lock);
+            return -2;
+        }
+        SetConsoleTitleW(L"Orion Emulator Status");
+        win = GetConsoleWindow();
+    }
+
+    if (!open) {
+        if (win) ShowWindow(win, SW_HIDE);
+        g_console_visible.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_console_lock);
+        return 0;
+    }
+
+    if (!win) {
+        ReleaseSRWLockExclusive(&g_console_lock);
+        return -2;
+    }
+    if (!g_console_thread_up.exchange(true, std::memory_order_acq_rel)) {
+        g_console_stop.store(false, std::memory_order_release);
+        HANDLE t = CreateThread(nullptr, 0, console_thread, nullptr, 0, nullptr);
+        if (!t) {
+            g_console_thread_up.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&g_console_lock);
+            return -2;
+        }
+        if (g_console_thread) CloseHandle(g_console_thread);
+        g_console_thread = t;
+    }
+    ShowWindow(win, SW_SHOW);
+    g_console_visible.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_console_lock);
+    return 1;
 }
 
 void start_debug_console() {
     if (!config::debug_console()) return;
-    int expected = 0;
-    if (!g_console_started.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        return;
-    }
-    g_console_stop.store(false, std::memory_order_release);
-    HANDLE t = CreateThread(nullptr, 0, console_thread, nullptr, 0, nullptr);
-    if (t) CloseHandle(t);
+    console_request(1);
 }
 
 void stop_debug_console() {
+    AcquireSRWLockExclusive(&g_console_lock);
     g_console_stop.store(true, std::memory_order_release);
+    g_console_visible.store(false, std::memory_order_release);
+    HWND win = GetConsoleWindow();
+    if (win) ShowWindow(win, SW_HIDE);
+    HANDLE t = g_console_thread;
+    g_console_thread = nullptr;
+    ReleaseSRWLockExclusive(&g_console_lock);
+
+    if (t) {
+        WaitForSingleObject(t, 2000);
+        CloseHandle(t);
+    }
+    if (GetConsoleWindow()) FreeConsole();
 }
 
 uint64_t boot_us() {

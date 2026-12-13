@@ -44,6 +44,27 @@ wchar_t g_module_dll[1024] = L"module.dll";
 wchar_t g_self_dll_name[260] = L"";
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
+// One table for emu.ini parsing, the registry keys, the environment and the ABI
+// the module sees. Effect says whether a change reaches the live client or waits
+// for the next attach; anything applied during init (hwid, tls, stealth, module
+// load) cannot be undone from a running script.
+constexpr orion::emu_api::FlagInfo FLAGS[] = {
+    {"debug_log", BIT_DEBUG, orion::emu_api::Effect::Live, "boot.log traces and detlog JSONL"},
+    {"debug_console", BIT_DEBUG_CONSOLE, orion::emu_api::Effect::Live, "status console window"},
+    {"status_file", BIT_STATUS_FILE, orion::emu_api::Effect::Live, "emu_status.txt snapshots"},
+    {"rotate_hwid", BIT_ROTATE, orion::emu_api::Effect::NextAttach, "random hwid every launch"},
+    {"rand_hwid", BIT_RAND_HWID, orion::emu_api::Effect::NextAttach, "spoof hardware identifiers"},
+    {"rand_id", BIT_RAND_ID, orion::emu_api::Effect::NextAttach, "spoof session identifiers"},
+    {"tls_enable", BIT_TLS, orion::emu_api::Effect::NextAttach, "TLS callback"},
+    {"mux_write", BIT_MUX, orion::emu_api::Effect::NextAttach, "multiplex write path"},
+    {"violation_enable", BIT_VIOLATION, orion::emu_api::Effect::NextAttach, "violation monitor"},
+    {"stealth", BIT_STEALTH, orion::emu_api::Effect::NextAttach, "hide from PEB and wipe headers"},
+    {"multi_instance", BIT_MULTI_INSTANCE, orion::emu_api::Effect::NextAttach, "isolate ROBLOX_singleton"},
+    {"iat_clean", BIT_IAT_CLEAN, orion::emu_api::Effect::NextAttach, "keep sensitive IAT slots original"},
+    {"load_module", BIT_LOAD_MODULE, orion::emu_api::Effect::NextAttach, "load Module.dll at boot"},
+    {"win_crash_dialog", BIT_WIN_CRASH_DIALOG, orion::emu_api::Effect::NextAttach, "let Windows show its crash dialog"},
+};
+
 bool w_ieq(const wchar_t* a, size_t len, const wchar_t* b) {
     size_t blen = wcslen(b);
     if (len != blen) return false;
@@ -158,22 +179,11 @@ void apply_ini_kv(ConfigValues& out, const char* key, size_t klen, const char* v
         const char* name;
         uint32_t mask;
     };
-    static constexpr BoolKey BOOL_KEYS[] = {
-        {"debug_log", BIT_DEBUG},         {"debug_console", BIT_DEBUG_CONSOLE},
-        {"rotate_hwid", BIT_ROTATE},      {"tls_enable", BIT_TLS},
-        {"mux_write", BIT_MUX},           {"violation_enable", BIT_VIOLATION},
-        {"rand_hwid", BIT_RAND_HWID},     {"rand_id", BIT_RAND_ID},
-        {"load_module", BIT_LOAD_MODULE}, {"stealth", BIT_STEALTH},
-        {"status_file", BIT_STATUS_FILE},
-        {"multi_instance", BIT_MULTI_INSTANCE},
-        {"iat_clean", BIT_IAT_CLEAN},     {"win_crash_dialog", BIT_WIN_CRASH_DIALOG},
-    };
-
-    for (const auto& bk : BOOL_KEYS) {
-        if (a_ieq(key, klen, bk.name)) {
+    for (const auto& flag : FLAGS) {
+        if (a_ieq(key, klen, flag.name)) {
             bool b = false;
             if (parse_bool_str(wval, static_cast<size_t>(wlen), b)) {
-                set_bit(out.bits, bk.mask, b);
+                set_bit(out.bits, flag.mask, b);
             }
             return;
         }
@@ -474,6 +484,39 @@ uint32_t hwid_seed() {
 }
 bool ini_loaded() {
     return g_ini_loaded.load(std::memory_order_acquire);
+}
+
+size_t flag_count() {
+    return sizeof(FLAGS) / sizeof(FLAGS[0]);
+}
+
+const orion::emu_api::FlagInfo* flag_table() {
+    return FLAGS;
+}
+
+bool flag_get(uint32_t mask) {
+    return is_on(mask);
+}
+
+void flag_assign(uint32_t mask, bool value) {
+    uint32_t cur = g_bits.load(std::memory_order_acquire);
+    for (;;) {
+        uint32_t next = value ? (cur | mask) : (cur & ~mask);
+        if (g_bits.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) return;
+    }
+}
+
+int seed_set(const char* profile) {
+    if (!profile || profile[0] == '\0') return -1;
+    wchar_t wbuf[256]{};
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, profile, -1, wbuf, 256);
+    if (wlen <= 1 || wlen > 256) return -1;
+
+    ConfigValues v{};
+    apply_seed_w(v, wbuf, static_cast<size_t>(wlen - 1));
+    g_has_seed.store(v.has_hwid_seed, std::memory_order_release);
+    g_hwid_seed.store(v.hwid_seed, std::memory_order_release);
+    return 1;
 }
 
 std::vector<std::wstring> parse_module_list(const wchar_t* spec) {
