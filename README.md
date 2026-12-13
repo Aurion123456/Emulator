@@ -1,5 +1,7 @@
 pro emu yes or no
 
+credit to Nil(nildadev) my boy :3
+
 ## Requirements
 
 - Windows x64 + Visual Studio (C++ desktop tools: `cl`, `ml64`, `rc`, `link`, `nmake`)
