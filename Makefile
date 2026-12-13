@@ -15,6 +15,8 @@ HEADERS = \
 	include\zstd.hpp \
 	include\config.hpp \
 	include\detlog.hpp \
+	include\emu_control.hpp \
+	include\emu_api.hpp \
 	include\hooks.hpp \
 	include\hwid.hpp \
 	include\image.hpp \
@@ -31,6 +33,7 @@ CORE_OBJS = \
 	$(OBJ_DIR)\zstd.obj \
 	$(OBJ_DIR)\config.obj \
 	$(OBJ_DIR)\detlog.obj \
+	$(OBJ_DIR)\emu_control.obj \
 	$(OBJ_DIR)\hooks.obj \
 	$(OBJ_DIR)\hwid.obj \
 	$(OBJ_DIR)\image.obj \

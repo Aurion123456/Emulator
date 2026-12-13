@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 namespace hooks {
 
@@ -29,6 +30,33 @@ HookSlot g_slot;
 std::atomic<void*> g_id_orig{nullptr};
 std::atomic<void*> g_id_tramp{nullptr};
 std::atomic<bool> g_id_tramp_in_pad{false};
+
+// Fallback trampoline pool inside this image (MEM_IMAGE, never a private
+// allocation): external scanners count private executable pages, and the
+// client image pad this used to fall back from is only a few hundred bytes.
+#pragma section("tramp", read, write)
+__declspec(allocate("tramp")) alignas(4096) uint8_t g_tramp_pool[4096];
+std::mutex g_tramp_mu;
+size_t g_tramp_off = 0;
+bool g_tramp_rx = false;
+
+void* alloc_pool_code(const uint8_t* code, size_t len) {
+    std::lock_guard<std::mutex> lock(g_tramp_mu);
+    const size_t aligned = (len + 15u) & ~size_t(15u);
+    if (g_tramp_off + aligned > sizeof(g_tramp_pool)) return nullptr;
+    uint8_t* slot = g_tramp_pool + g_tramp_off;
+    DWORD old = 0;
+    if (g_tramp_rx) {
+        if (!VirtualProtect(g_tramp_pool, sizeof(g_tramp_pool), PAGE_EXECUTE_READWRITE, &old)) return nullptr;
+        g_tramp_rx = false;
+    }
+    std::memcpy(slot, code, len);
+    if (!VirtualProtect(g_tramp_pool, sizeof(g_tramp_pool), PAGE_EXECUTE_READ, &old)) return nullptr;
+    g_tramp_rx = true;
+    FlushInstructionCache(GetCurrentProcess(), slot, len);
+    g_tramp_off += aligned;
+    return slot;
+}
 
 void jmp_a(uint8_t (&out)[16], const void* target) {
     out[0] = 0xFF;
@@ -93,18 +121,13 @@ bool tramp_make(uint8_t* at, size_t prologue, std::atomic<void*>& out) {
         return true;
     }
 
-    void* mem = VirtualAlloc(nullptr, prologue + 14, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!mem) return false;
-    std::memcpy(mem, code, prologue + 14);
-    DWORD old = 0;
-    if (!VirtualProtect(mem, prologue + 14, PAGE_EXECUTE_READ, &old)) {
-        VirtualFree(mem, 0, MEM_RELEASE);
-        return false;
+    if (void* pool_mem = alloc_pool_code(code, prologue + 14)) {
+        // Image-backed like the pad path: tramp_free must not release it.
+        g_id_tramp_in_pad.store(true, std::memory_order_release);
+        out.store(pool_mem, std::memory_order_release);
+        return true;
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, prologue + 14);
-    g_id_tramp_in_pad.store(false, std::memory_order_release);
-    out.store(mem, std::memory_order_release);
-    return true;
+    return false;
 }
 
 void tramp_free(std::atomic<void*>& out) {
