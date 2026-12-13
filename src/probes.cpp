@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 
 namespace probes {
 
@@ -1654,6 +1655,99 @@ uintptr_t wrapper_for(const char* symbol) {
         }
     }
     return 0;
+}
+
+namespace {
+
+// Hardware-breakpoint arming mirroring stock Hyperion: DR0 points at a
+// read-only data word inside the client image and DR7 enables an 8-byte
+// write watchpoint on it. The watched page is never written, so the
+// watchpoint never traps, but every thread carries the DR footprint a
+// stock client has. Threads that already carry a DR0 keep theirs.
+uint64_t g_dr_target = 0;
+
+const uint64_t dr_watch_fallback[8] = {0xC382300000000001ULL, 0xC382300000000002ULL, 0xC382300000000003ULL,
+                                       0xC382300000000004ULL, 0xC382300000000005ULL, 0xC382300000000006ULL,
+                                       0xC382300000000007ULL, 0xC382300000000008ULL};
+
+uint64_t dr_watch_target() {
+    if (g_dr_target) return g_dr_target;
+    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    if (base) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 0x1000) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+                    if (std::memcmp(sec->Name, ".rdata", 6) == 0) {
+                        g_dr_target = reinterpret_cast<uint64_t>(base + sec->VirtualAddress + 0x40);
+                        return g_dr_target;
+                    }
+                }
+            }
+        }
+    }
+    g_dr_target = reinterpret_cast<uint64_t>(&dr_watch_fallback[0]);
+    return g_dr_target;
+}
+
+void arm_thread_dr(DWORD tid, uint64_t target) {
+    if (!tid || !target) return;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+    if (!h) return;
+    if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(h, &ctx) && ctx.Dr0 == 0) {
+            ctx.Dr0 = target;
+            ctx.Dr7 = (ctx.Dr7 & ~0xD0001ULL) | 0xD0001ULL; // L0, write, 8 bytes
+            SetThreadContext(h, &ctx);
+        }
+        ResumeThread(h);
+    }
+    CloseHandle(h);
+}
+
+DWORD WINAPI dr_arming_loop(LPVOID) {
+    const DWORD self = GetCurrentThreadId();
+    const DWORD pid = GetCurrentProcessId();
+    for (;;) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self)
+                        arm_thread_dr(te.th32ThreadID, g_dr_target);
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+        }
+        Sleep(50);
+    }
+}
+
+} // namespace
+
+void start_dr_arming() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        g_dr_target = dr_watch_target();
+        // Two loops: each skips only its own TID, so they arm each other.
+        // A single loop would leave itself unarmed (a thread cannot suspend
+        // and recontext itself), and a one-shot arm races thread creation.
+        HANDLE threads[2]{};
+        for (HANDLE& t : threads) {
+            t = CreateThread(nullptr, 0, dr_arming_loop, nullptr, 0, nullptr);
+        }
+        for (const HANDLE t : threads) {
+            if (!t) continue;
+            arm_thread_dr(GetThreadId(t), g_dr_target);
+            CloseHandle(t);
+        }
+    });
 }
 
 } // namespace probes
