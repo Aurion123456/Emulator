@@ -8,7 +8,7 @@ OBJ_DIR = $(OUT_DIR)\obj
 DLL = $(OUT_DIR)\RobloxPlayerBeta.dll
 TEST_EXE = $(OUT_DIR)\emulator_tests.exe
 
-CXXFLAGS = /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /Oy- /D_CRT_SECURE_NO_WARNINGS /Iinclude /I..\module\src\core\emulator /Fo"$(OBJ_DIR)\\"
+CXXFLAGS = /nologo /std:c++20 /O2 /MT /EHsc /W4 /WX- /Oy- /D_CRT_SECURE_NO_WARNINGS /Iinclude /Fo"$(OBJ_DIR)\\"
 LIBS = kernel32.lib user32.lib advapi32.lib bcrypt.lib iphlpapi.lib ws2_32.lib
 
 HEADERS = \
@@ -16,7 +16,7 @@ HEADERS = \
 	include\config.hpp \
 	include\detlog.hpp \
 	include\emu_control.hpp \
-	..\module\src\core\emulator\emu_api.hpp \
+	include\emu_api.hpp \
 	include\hooks.hpp \
 	include\hwid.hpp \
 	include\image.hpp \
