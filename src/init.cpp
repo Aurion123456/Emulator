@@ -1,6 +1,7 @@
 #include "init.hpp"
 #include "config.hpp"
 #include "detlog.hpp"
+#include "emu_control.hpp"
 #include "hooks.hpp"
 #include "hwid.hpp"
 #include "image.hpp"
@@ -192,6 +193,9 @@ DWORD WINAPI lod(LPVOID) {
             continue;
         }
         detlog::trace_fmt("lod: module=%p", mod);
+        if (!emu_control::attach(mod)) {
+            detlog::trace_fmt("lod: module=%p has no %s export", mod, orion::emu_api::ATTACH_EXPORT);
+        }
         if (config::stealth()) {
             hide_module(mod);
             uintptr_t hbase = 0;
@@ -341,7 +345,9 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) {
 DWORD WINAPI svc_report(LPVOID) {
     Sleep(8000);
     uint32_t probe = 0, fails = 0;
-    services::self_test(probe, fails);
+    // No live self-test: firing deliberate service faults through the VEH at
+    // runtime is itself detectable. services::self_test stays exercised by
+    // the offline unit tests instead.
     services::coverage_log("boot");
 
     uintptr_t handle = 0;
@@ -352,9 +358,8 @@ DWORD WINAPI svc_report(LPVOID) {
                       detlog::det_heat(), detlog::det_events(), detlog::det_rate_drop(),
                       static_cast<unsigned long long>(handle), static_cast<unsigned long long>(bytes), fail_cnt, err);
 
-    if (fails != 0 || __popcnt(probe) != static_cast<int>(profile::RULE_COUNT)) {
-        detlog::trace_fmt("boot: svc self incomplete rules=%d fails=%u", __popcnt(probe), fails);
-    }
+    (void)probe;
+    (void)fails;
 
     if (detlog::enabled()) {
         DWORD wait = 15000;
@@ -591,6 +596,7 @@ bool prep() {
     spawn_svc_report();
     detlog::start_debug_console();
     violation::spawn();
+    probes::start_dr_arming();
 
     if (config::load_module()) {
         detlog::set_module_status("pending", 0);
