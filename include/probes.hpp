@@ -7,6 +7,7 @@
 namespace probes {
 
 bool hook(const char* name, void* real, void** out);
+void prepare_dr_watch();
 void start_dr_arming();
 bool nt_selftest(uint8_t* base);
 bool nt_install_check(void* gpa_ptr);

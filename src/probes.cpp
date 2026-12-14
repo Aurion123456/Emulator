@@ -1731,6 +1731,10 @@ DWORD WINAPI dr_arming_loop(LPVOID) {
 
 } // namespace
 
+void prepare_dr_watch() {
+    dr_watch_target();
+}
+
 void start_dr_arming() {
     static std::once_flag once;
     std::call_once(once, [] {

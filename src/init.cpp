@@ -559,6 +559,7 @@ bool prep() {
         return true;
     }
 
+    probes::prepare_dr_watch();
     if (config::stealth()) scrub_peb();
 
     uint8_t* base = state::base();
