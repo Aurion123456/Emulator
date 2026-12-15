@@ -6,12 +6,12 @@
 
 namespace profile {
 
-inline constexpr const char* CLIENT_VERSION = "70bb79661b974de9";
-inline constexpr const char* CLIENT_BUILD = "0.750.0.7502041";
-inline constexpr const char* SOURCE_SHA256 = "9d35014da8e7e1af27f2bb69234521a2ee39675f94fc6690a7cf6636b48954ef";
-inline constexpr const char* TRAP_PAYLOAD_SHA256 = "9d35014da8e7e1af27f2bb69234521a2ee39675f94fc6690a7cf6636b48954ef";
-inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "05e7760aec06290f49d10c27b78c12747ad5ea69b0b94bddfe574c864893164a";
-inline constexpr const char* PAYLOAD_ARCHIVE = "payload.7z";
+inline constexpr const char* CLIENT_VERSION = "unknown";
+inline constexpr const char* CLIENT_BUILD = "0.751.0.7511587";
+inline constexpr const char* SOURCE_SHA256 = "3352e625e75af9ede74a1efe9acaea8ea5816e22521be8f7077958b82f3aa1be";
+inline constexpr const char* TRAP_PAYLOAD_SHA256 = "3352e625e75af9ede74a1efe9acaea8ea5816e22521be8f7077958b82f3aa1be";
+inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "90882bc0fb8e409cc980eee1d077d77c3706853c4e75f68b2e8151d1327a8434";
+inline constexpr const char* PAYLOAD_ARCHIVE = "payload.zst";
 
 inline constexpr bool PROTECTED_SERVICES_VERIFIED = false;
 inline constexpr bool SERVICE_SUCCESS_VALUES_VERIFIED = false;
@@ -20,60 +20,43 @@ inline constexpr bool CHALLENGE_CONSTANTS_VERIFIED = false;
 inline constexpr bool ORIGINAL_HOST_HEADERS_VERIFIED = false;
 inline constexpr bool RUNTIME_VERIFIED = false;
 
-inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0A087000;
-inline constexpr uint32_t IMAGE_SIZE = 0x0A07E000;
-inline constexpr uint32_t ORIGINAL_ENTRY = 0x0A07C004;
-inline constexpr uint32_t IMAGE_TIMESTAMP = 0x328FB7FF;
+inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0A201000;
+inline constexpr uint32_t IMAGE_SIZE = 0x0A1FA000;
+inline constexpr uint32_t ORIGINAL_ENTRY = 0x0A1F8004;
+inline constexpr uint32_t IMAGE_TIMESTAMP = 0x984B5EC6;
 inline constexpr uint32_t TEXT_RVA = 0x00001000;
-inline constexpr uint32_t TEXT_MAP = 0x06807000;
-inline constexpr uint32_t PAYLOAD_TEXT = 0x06807000;
+inline constexpr uint32_t TEXT_MAP = 0x06938C00;
+inline constexpr uint32_t PAYLOAD_TEXT = 0x06938C00;
 inline constexpr uint32_t PROFILE_PAD_BYTES = 0x00000200;
-inline constexpr uint32_t UNWIND_RVA = 0x09B66000;
-inline constexpr uint32_t UNWIND_COUNT = 0x00042508;
-inline constexpr uint32_t LUA_RVA = 0x01FACF40;
-inline constexpr uint32_t PNG_RVA = 0x04D67D52;
-inline constexpr uint32_t IDENTITY_RVA = 0x034D53F0;
-inline constexpr uint32_t TRAY_SPAWN = 0x007DDA82;
-inline constexpr uint32_t TRAY_CLOSE = 0x007A0FB8;
-inline constexpr uint32_t TRAY_CLOSE_TARGET = 0x007A10BA;
-inline constexpr uint32_t MUX_RVA = 0x0897C6D8;
-inline constexpr uint32_t PROXY_RVA = 0x085F3960;
-inline constexpr uint32_t HYPERION_TIMESTAMP = 0x9C8F1366;
-inline constexpr uint32_t HYPERION_IMAGE_SIZE = 0x01190000;
-inline constexpr uint32_t RAW_TASKSCHEDULER = 0x075A22B8;
-inline constexpr uint32_t HEARTBEAT_NAME = 0x075A4070;
+inline constexpr uint32_t UNWIND_RVA = 0x09CD9000;
+inline constexpr uint32_t UNWIND_COUNT = 0x00042CD4;
+inline constexpr uint32_t LUA_RVA = 0x02018BE0;
+inline constexpr uint32_t PNG_RVA = 0x04E338F2;
+inline constexpr uint32_t IDENTITY_RVA = 0x0390C310;
+inline constexpr uint32_t MUX_RVA = 0x00000000;
+inline constexpr uint32_t PROXY_RVA = 0x00000000;
+inline constexpr uint32_t RAW_TASKSCHEDULER = 0x09C22AF8;
+inline constexpr uint32_t HEARTBEAT_NAME = 0x00000000;
 inline constexpr uint32_t JOB_START = 0x000000C8;
 inline constexpr uint32_t HEARTBEAT_NAME_OFFSET = 0x00000018;
-inline constexpr uint32_t K_YARA = 0x0303CC00;
-inline constexpr uint32_t K_YARA_IN = 0x030B9840;
-inline constexpr uint32_t K_YARA_FREE = 0x063EA400;
-inline constexpr uint32_t K_PKT = 0x030B97C0;
-inline constexpr uint32_t K_ID_JSON = 0x049E4F60;
-inline constexpr uint32_t MAIN_CALL_RVA = 0x007C7E1F;
-inline constexpr uint32_t MAIN_RESUME_RVA = 0x007C7E24;
-inline constexpr uint32_t MAIN_INIT_RVA = 0x007668B0;
-inline constexpr uint32_t CODECVT_JNE_RVA = 0x0079A4BC;
-inline constexpr uint32_t KILL1_RVA = 0x053C5B75;
-inline constexpr uint32_t KILL2_RVA = 0x053C48D7;
-inline constexpr uint32_t RESTORED_ENTRY = 0x063C8C70;
-inline constexpr uint32_t PROFILE_RESTORED_ENTRY = 0x063C8C70;
-inline constexpr uint32_t WATERMARK_ENTRY = 0x063C8C70;
-inline constexpr uint32_t TEXT_VSIZE = 0x06806D2C;
+inline constexpr uint32_t RESTORED_ENTRY = 0x064F4A90;
+inline constexpr uint32_t WATERMARK_ENTRY = 0x064F4A90;
+inline constexpr uint32_t TEXT_VSIZE = 0x06938B8C;
 inline constexpr uint32_t TEXT_PAD = TEXT_MAP - TEXT_VSIZE;
 inline constexpr uint32_t UNWIND_SIZE = UNWIND_COUNT * 12;
 inline constexpr uint32_t PAYLOAD_SIZE = TEXT_MAP + 8 + UNWIND_SIZE;
-inline constexpr uint32_t DEVICE_IO_RVA = 0x068094E0;
-inline constexpr uint32_t GETPROC_RVA = 0x06809CE0;
+inline constexpr uint32_t DEVICE_IO_RVA = 0x0693B4E0;
+inline constexpr uint32_t GETPROC_RVA = 0x0693BCB8;
 inline constexpr uint64_t PAYLOAD_COUNT = static_cast<uint64_t>(UNWIND_COUNT);
 
-inline constexpr uint32_t TLS_RVAS[4] = { 0x00753E50, 0x063C8470, 0x063C88C0, 0x00000000 };
-inline constexpr uint8_t TEXT_HEAD[32] = { 0x13, 0x01, 0x66, 0x5C, 0x58, 0x32, 0xB1, 0x74, 0xCC, 0x3A, 0x88, 0xC2, 0xE1, 0xA7, 0x92, 0xB4, 0x7E, 0xD7, 0xBD, 0x94, 0x79, 0xE3, 0x19, 0x06, 0x70, 0x61, 0xBF, 0x30, 0xFA, 0x1D, 0x3F, 0xCE };
+inline constexpr uint32_t TLS_RVAS[4] = { 0x00752260, 0x064F4290, 0x064F46E0, 0x00752270 };
+inline constexpr uint8_t TEXT_HEAD[32] = { 0x37, 0x5F, 0x11, 0x8A, 0x7E, 0x0E, 0x88, 0xED, 0x3B, 0x22, 0x6F, 0xBE, 0x98, 0xD4, 0xB0, 0x74, 0x38, 0xE9, 0xED, 0x08, 0xE2, 0x89, 0x0E, 0xFC, 0x0A, 0xF4, 0x41, 0xD9, 0xB2, 0x52, 0xE7, 0x27 };
 inline constexpr uint8_t PNG_EXPECTED[7] = { 0x44, 0x8B, 0x6D, 0xAF, 0x45, 0x0B, 0xEA };
 inline constexpr uint8_t PNG_REPLACEMENT[7] = { 0x41, 0xBD, 0x07, 0x00, 0x00, 0x00, 0x90 };
 inline constexpr uint8_t LUA_EXPECTED[10] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xDA, 0x48 };
-inline constexpr uint8_t TRAY_SPAWN_EXPECTED[6] = { 0xFF, 0x15, 0x90, 0xB9, 0x02, 0x06 };
-inline constexpr uint8_t TRAY_CLOSE_EXPECTED[6] = { 0x0F, 0x84, 0xFC, 0x00, 0x00, 0x00 };
-inline constexpr uint8_t TRAY_CLOSE_REPLACEMENT[6] = { 0xE9, 0xFD, 0x00, 0x00, 0x00, 0x90 };
+inline constexpr uint8_t TRAY_SPAWN_EXPECTED[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+inline constexpr uint8_t TRAY_CLOSE_EXPECTED[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+inline constexpr uint8_t TRAY_CLOSE_REPLACEMENT[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
 enum class Service : uint8_t {
     Acknowledge1,
@@ -111,7 +94,7 @@ struct Rule {
     uint32_t ok_rax;
 };
 
-inline constexpr size_t IMPORT_COUNT = 860;
+inline constexpr size_t IMPORT_COUNT = 856;
 inline constexpr size_t RULE_COUNT = 18;
 
 extern const Import IMPORTS[IMPORT_COUNT];

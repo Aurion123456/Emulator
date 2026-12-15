@@ -13,6 +13,7 @@
 #include "win.hpp"
 #include "zstd.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -268,7 +269,8 @@ void test_services() {
 }
 
 void test_violation() {
-    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x9400000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    const size_t sim_size = std::max<size_t>(profile::DECRYPTED_IMAGE_SIZE, profile::RAW_TASKSCHEDULER + 0x1000);
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, sim_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     CHECK(base != nullptr);
     uintptr_t b = reinterpret_cast<uintptr_t>(base);
     uintptr_t sched = b + 0x10000;

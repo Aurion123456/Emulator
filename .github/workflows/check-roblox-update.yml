@@ -1,0 +1,127 @@
+name: Check Roblox Update
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check Roblox Live & Future WindowsPlayer Versions
+        id: check
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          def ver_tuple(v: str) -> tuple[int, ...]:
+              return tuple(int(x) for x in re.findall(r"\d+", v))
+
+          def fetch_json(url: str, ua: str = "Mozilla/5.0") -> dict:
+              req = urllib.request.Request(url, headers={"User-Agent": ua})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          with open("include/profile.hpp", "r", encoding="utf-8") as f:
+              hpp = f.read()
+          m = re.search(r'CLIENT_BUILD\s*=\s*"([^"]+)"', hpp)
+          if not m:
+              raise RuntimeError("CLIENT_BUILD not found in include/profile.hpp")
+          current_build = m.group(1)
+
+          # 1. Current live build
+          live_data = fetch_json("https://clientsettings.roblox.com/v2/client-version/WindowsPlayer")
+          live_build = live_data["version"]
+          live_upload = live_data["clientVersionUpload"]
+
+          # 2. Future build (WEAO future API, fallback to DeployHistory.txt)
+          future_build = ""
+          future_upload = ""
+          try:
+              weao = fetch_json("https://weao.xyz/api/versions/future", ua="WEAO-3PService")
+              win_resp = weao.get("WindowsResponse") or {}
+              future_build = win_resp.get("version", "")
+              future_upload = win_resp.get("clientVersionUpload") or weao.get("Windows", "")
+          except Exception as e:
+              print(f"WEAO future check failed ({e}), falling back to DeployHistory.txt")
+              req = urllib.request.Request("https://setup.rbxcdn.com/DeployHistory.txt", headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  txt = resp.read().decode("utf-8", errors="replace")
+              matches = re.findall(r"New WindowsPlayer (\S+) at .*?git hash:\s*(\d+\.\d+\.\d+\.\d+)", txt)
+              if matches:
+                  future_upload, future_build = matches[-1]
+
+          # Pick the highest version newer than current_build
+          candidates = [("live", live_build, live_upload)]
+          if future_build:
+              candidates.append(("future", future_build, future_upload))
+
+          best_kind, best_build, best_upload = "", "", ""
+          for kind, bld, upl in candidates:
+              if ver_tuple(bld) > ver_tuple(current_build):
+                  if not best_build or ver_tuple(bld) >= ver_tuple(best_build):
+                      best_kind, best_build, best_upload = kind, bld, upl
+
+          changed = "true" if best_build else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"current_build={current_build}\n")
+              out.write(f"live_build={live_build}\n")
+              out.write(f"future_build={future_build}\n")
+              out.write(f"target_kind={best_kind}\n")
+              out.write(f"target_build={best_build}\n")
+              out.write(f"target_upload={best_upload}\n")
+              out.write(f"changed={changed}\n")
+
+          print(f"current={current_build} live={live_build} future={future_build} ({future_upload}) changed={changed}")
+          PY
+
+      - name: Open Issue on New Live or Future Roblox Build
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_BUILD: ${{ steps.check.outputs.current_build }}
+          LIVE_BUILD: ${{ steps.check.outputs.live_build }}
+          FUTURE_BUILD: ${{ steps.check.outputs.future_build }}
+          TARGET_KIND: ${{ steps.check.outputs.target_kind }}
+          TARGET_BUILD: ${{ steps.check.outputs.target_build }}
+          TARGET_UPLOAD: ${{ steps.check.outputs.target_upload }}
+        shell: bash
+        run: |
+          TITLE="Roblox ${TARGET_KIND} update detected: ${TARGET_BUILD} (${TARGET_UPLOAD})"
+          EXISTING=$(gh issue list --state open --search "\"${TARGET_BUILD}\" in:title" --json number --jq 'length')
+          if [ "$EXISTING" -gt 0 ]; then
+            echo "Issue already open for ${TARGET_BUILD}, skipping."
+            exit 0
+          fi
+
+          CDN_LINE="(version-hidden; gunakan exe lokal atau isi \`live_exe_url\`)"
+          if [ -n "${TARGET_UPLOAD}" ] && [ "${TARGET_UPLOAD}" != "version-hidden" ]; then
+            CDN_LINE="https://setup.rbxcdn.com/${TARGET_UPLOAD}-RobloxApp.zip"
+          fi
+
+          gh issue create \
+            --title "${TITLE}" \
+            --body "$(cat <<EOF
+          Roblox merilis **${TARGET_KIND} build** baru untuk **WindowsPlayer**:
+
+          - **Current repo build:** \`${CURRENT_BUILD}\`
+          - **Live build:** \`${LIVE_BUILD}\`
+          - **Future build:** \`${FUTURE_BUILD}\`
+          - **Target build:** \`${TARGET_BUILD}\` (\`${TARGET_UPLOAD}\`)
+          - **CDN RobloxApp:** ${CDN_LINE}
+
+          ### Langkah Update
+          1. Dump \`payload.bin\` dan \`RobloxPlayerBeta_decrypted.exe\` dari build \`${TARGET_BUILD}\`.
+          2. Jalankan workflow **Retarget & Build** (\`retarget.yml\`) lewat tab **Actions** dengan URL \`RobloxPlayerBeta_decrypted.exe\`, \`payload.bin\`, dan \`upload_version = ${TARGET_UPLOAD}\`.
+          EOF
+          )"
