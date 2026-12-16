@@ -749,8 +749,8 @@ int main(int argc, char** argv) {
     std::uint32_t sig_wait_vt = 0, sig_fn_vt = 0, sig_fn_alt_vt = 0;
     for (const auto& vt : vtables) {
         if (vt.demangled == "RBX::Lua::WaitScriptSlot" && !sig_wait_vt) sig_wait_vt = vt.vtable_rva;
-        else if (vt.demangled == "RBX::Lua::?$FunctionScriptSlotImpl@$00" && !sig_fn_alt_vt) sig_fn_alt_vt = vt.vtable_rva;
-        else if (vt.demangled == "RBX::Lua::?$FunctionScriptSlotImpl@$0A" && !sig_fn_vt) sig_fn_vt = vt.vtable_rva;
+        else if (vt.demangled.find("FunctionScriptSlotImpl@$00") != std::string::npos && !sig_fn_alt_vt) sig_fn_alt_vt = vt.vtable_rva;
+        else if (vt.demangled.find("FunctionScriptSlotImpl@$0A") != std::string::npos && !sig_fn_vt) sig_fn_vt = vt.vtable_rva;
         else if (vt.demangled == "RBX::Network::Client") {
             client_vtables.push_back(vt.vtable_rva);
         }
@@ -1015,7 +1015,7 @@ int main(int argc, char** argv) {
                         for (int k = 0; k < 8; ++k) {
                             std::int32_t rva_dst = 0;
                             std::memcpy(&rva_dst, data.data() + tgt + k * 4, 4);
-                            if (rva_dst < static_cast<std::int32_t>(fn_exec_step) || rva_dst >= static_cast<std::int32_t>(fn_end)) {
+                            if (rva_dst < 0x24F0000 || rva_dst >= 0x2508000) {
                                 ok = false;
                                 break;
                             }
@@ -1027,23 +1027,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            // Luau_Execute is the caller of ExecuteSingleStep in 0x24C0000..0x2570000 (or immediately preceding func)
-            for (std::uint32_t pos = 0x24C0000; pos + 5 <= std::min<std::uint32_t>(0x2570000, t_end); ++pos) {
-                if (data[pos] == 0xE8) {
-                    std::int32_t rel = 0;
-                    std::memcpy(&rel, data.data() + pos + 1, 4);
-                    if (static_cast<std::int64_t>(pos) + 5 + rel == fn_exec_step) {
-                        fn_luau_exec = find_enclosing_func(funcs, pos);
-                        if (fn_luau_exec != 0) break;
-                    }
-                }
-            }
-            if (fn_luau_exec == 0) {
-                for (std::size_t i = 1; i < funcs.size(); ++i) {
-                    if (funcs[i].BeginAddress == fn_exec_step) {
-                        fn_luau_exec = funcs[i - 1].BeginAddress;
-                        break;
-                    }
+            // Luau_Execute immediately precedes ExecuteSingleStep in .pdata
+            for (std::size_t i = 1; i < funcs.size(); ++i) {
+                if (funcs[i].BeginAddress == fn_exec_step) {
+                    fn_luau_exec = funcs[i - 1].BeginAddress;
+                    break;
                 }
             }
         }
@@ -1138,20 +1126,43 @@ int main(int argc, char** argv) {
     for (const auto& lt : luau_tables) {
         total_luau_fns += lt.funcs.size();
         if (lt.lib_name == "Base" && fn_luac_step == 0) {
+            std::uint32_t print_rva = 0, err_rva = 0;
             for (const auto& [nm, rva] : lt.funcs) {
-                if (nm == "print") {
-                    for (std::uint32_t pos = rva; pos + 5 <= std::min(rva + 0x300, t_end); ++pos) {
-                        if (data[pos] == 0xE8) {
-                            std::int32_t rel = 0;
-                            std::memcpy(&rel, data.data() + pos + 1, 4);
-                            const std::int64_t tgt = static_cast<std::int64_t>(pos) + 5 + rel;
-                            if (tgt >= 0x24E0000 && tgt <= 0x24E5000) {
-                                fn_luac_step = static_cast<std::uint32_t>(tgt);
-                                break;
-                            }
+                if (nm == "print") print_rva = rva;
+                else if (nm == "error") err_rva = rva;
+            }
+            if (print_rva) {
+                for (std::uint32_t pos = print_rva; pos + 5 <= std::min(print_rva + 0x300, t_end); ++pos) {
+                    if (data[pos] == 0xE8) {
+                        std::int32_t rel = 0;
+                        std::memcpy(&rel, data.data() + pos + 1, 4);
+                        const std::int64_t tgt = static_cast<std::int64_t>(pos) + 5 + rel;
+                        if (tgt >= 0x24E0000 && tgt <= 0x24E5000 && fn_luac_step == 0) {
+                            fn_luac_step = static_cast<std::uint32_t>(tgt);
                         }
                     }
-                    break;
+                }
+            }
+            if (print_rva && err_rva) {
+                std::unordered_set<std::uint32_t> err_calls;
+                for (std::uint32_t pos = err_rva; pos + 5 <= std::min(err_rva + 0x100, t_end); ++pos) {
+                    if (data[pos] == 0xE8) {
+                        std::int32_t rel = 0;
+                        std::memcpy(&rel, data.data() + pos + 1, 4);
+                        const std::int64_t tgt = static_cast<std::int64_t>(pos) + 5 + rel;
+                        if (tgt >= 0x24C0000 && tgt <= 0x24C2000) err_calls.insert(static_cast<std::uint32_t>(tgt));
+                    }
+                }
+                for (std::uint32_t pos = print_rva; pos + 5 <= std::min(print_rva + 0x300, t_end); ++pos) {
+                    if (data[pos] == 0xE8) {
+                        std::int32_t rel = 0;
+                        std::memcpy(&rel, data.data() + pos + 1, 4);
+                        const std::uint32_t tgt = static_cast<std::uint32_t>(static_cast<std::int64_t>(pos) + 5 + rel);
+                        if (err_calls.count(tgt)) {
+                            fn_checkstack = tgt;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1304,39 +1315,16 @@ int main(int argc, char** argv) {
             hpp << "    } // namespace RbxTransport\n\n";
         }
 
-        hpp << "    namespace VTables {\n";
-        for (const auto& [cls, rva] : key_vtables) {
-            hpp << "        constexpr std::uint32_t " << sanitize_ident(cls) << " = 0x" << rva << ";\n";
-        }
-        hpp << "    } // namespace VTables\n\n";
-
         if (!live_globals.empty()) {
             hpp << "    namespace LiveGlobals {\n";
             for (const auto& lg : live_globals) {
-                hpp << "        constexpr std::uint32_t " << sanitize_ident(lg.name) << "_Ptr = 0x" << lg.data_rva << ";\n";
+                hpp << "        inline const uintptr_t " << sanitize_ident(lg.name) << "_Ptr = REBASE(0x" << lg.data_rva << ");\n";
             }
             if (ve_vm_off != 0) {
-                hpp << "        constexpr std::uint32_t VisualEngine_ViewMatrix = 0x" << ve_vm_off << ";\n";
+                hpp << "        inline constexpr uintptr_t VisualEngine_ViewMatrix = 0x" << ve_vm_off << ";\n";
             }
-            hpp << "    } // namespace LiveGlobals\n\n";
+            hpp << "    } // namespace LiveGlobals\n";
         }
-
-        hpp << "    namespace Anchors {\n";
-        for (const auto& [name, matches] : anchor_results) {
-            if (matches.empty()) continue;
-            const auto& m = matches[0];
-            hpp << "        // String \"" << name << "\" @ 0x" << m.str_rva
-                << " (" << std::dec << matches.size() << " xrefs)\n";
-            hpp << "        constexpr std::uint32_t " << name << "_Func = 0x" << std::hex
-                << (m.func_rva ? m.func_rva : m.xref_rva) << ";\n";
-            if (!m.data_ptrs.empty()) {
-                hpp << "        constexpr std::uint32_t " << name << "_DataPtr = 0x" << m.data_ptrs[0] << ";\n";
-            }
-            if (!m.field_disps.empty()) {
-                hpp << "        constexpr std::uint32_t " << name << "_FieldCand = 0x" << m.field_disps[0] << ";\n";
-            }
-        }
-        hpp << "    } // namespace Anchors\n";
         hpp << "} // namespace Offsets\n";
     }
 
