@@ -747,10 +747,17 @@ int main(int argc, char** argv) {
     std::map<std::string, std::uint32_t> key_vtables;
     std::vector<std::uint32_t> client_vtables;
     std::uint32_t sig_wait_vt = 0, sig_fn_vt = 0, sig_fn_alt_vt = 0;
+    std::uint32_t f_vt_int = 0, f_vt_dyn_int = 0, f_vt_str = 0, f_vt_bool = 0, f_vt_dyn_bool = 0, f_vt_chan = 0;
     for (const auto& vt : vtables) {
         if (vt.demangled == "RBX::Lua::WaitScriptSlot" && !sig_wait_vt) sig_wait_vt = vt.vtable_rva;
         else if (vt.demangled.find("FunctionScriptSlotImpl@$00") != std::string::npos && !sig_fn_alt_vt) sig_fn_alt_vt = vt.vtable_rva;
         else if (vt.demangled.find("FunctionScriptSlotImpl@$0A") != std::string::npos && !sig_fn_vt) sig_fn_vt = vt.vtable_rva;
+        else if (vt.demangled == "FLog::?$ValueGetSet@H" && !f_vt_int) f_vt_int = vt.vtable_rva;
+        else if (vt.demangled == "FInt::?$ValueGetSet@VValue" && !f_vt_dyn_int) f_vt_dyn_int = vt.vtable_rva;
+        else if (vt.demangled.find("ValueGetSet@V?$basic_string") != std::string::npos && !f_vt_str) f_vt_str = vt.vtable_rva;
+        else if (vt.demangled == "FLog::?$ValueGetSet@_N" && !f_vt_bool) f_vt_bool = vt.vtable_rva;
+        else if (vt.demangled == "FFlag::?$ValueGetSet@VValue" && !f_vt_dyn_bool) f_vt_dyn_bool = vt.vtable_rva;
+        else if (vt.demangled == "FLog::?$ValueGetSet@UChannel" && !f_vt_chan) f_vt_chan = vt.vtable_rva;
         else if (vt.demangled == "RBX::Network::Client") {
             client_vtables.push_back(vt.vtable_rva);
         }
@@ -976,8 +983,8 @@ int main(int argc, char** argv) {
         return out;
     };
 
-    // RobloxThread::GetCapabilities (0x1DEC9E0 pattern: movsxd rax, [rcx]; cmp eax, ...; movabs rax, 0x1000000000000000)
-    std::uint32_t fn_get_caps = 0;
+    // RobloxThread::GetCapabilities & IdentityPtr
+    std::uint32_t fn_get_caps = 0, rbx_identity_ptr = 0;
     for (std::uint32_t pos = 0x1D00000; pos + 16 <= std::min<std::uint32_t>(0x1F00000, t_end); ++pos) {
         if (data[pos] == 0x48 && data[pos + 1] == 0x63 && data[pos + 2] == 0x01 &&
             data[pos + 3] == 0x83 && data[pos + 4] == 0xF8) {
@@ -985,6 +992,17 @@ int main(int argc, char** argv) {
                 if (data[k] == 0x48 && data[k + 1] == 0xB8 &&
                     data[k + 8] == 0x00 && data[k + 9] == 0x10) {
                     fn_get_caps = pos;
+                    for (std::uint32_t d = fn_get_caps; d + 7 <= std::min(fn_get_caps + 0x400, t_end); ++d) {
+                        if ((data[d] == 0x48 || data[d] == 0x4C) && (data[d + 1] == 0x8B || data[d + 1] == 0x8D) && (data[d + 2] & 0xC7) == 0x05) {
+                            std::int32_t disp = 0;
+                            std::memcpy(&disp, data.data() + d + 3, 4);
+                            const std::int64_t tgt = static_cast<std::int64_t>(d) + 7 + disp;
+                            if (tgt >= d_start && tgt < d_end) {
+                                rbx_identity_ptr = static_cast<std::uint32_t>(tgt);
+                                break;
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -992,17 +1010,28 @@ int main(int argc, char** argv) {
         }
     }
 
-    // luaD_rawrunprotected & LuaD_throw
-    std::uint32_t fn_rawrunprotected = 0, fn_lua_throw = 0;
+    // luaD_rawrunprotected, LuaD_throw, luaG_runerrorL
+    std::uint32_t fn_rawrunprotected = 0, fn_lua_throw = 0, fn_runerrorL = 0;
     for (std::uint32_t pos = 0x24C0000; pos + 16 <= std::min<std::uint32_t>(0x24E0000, t_end); ++pos) {
         if (data[pos] == 0x48 && data[pos + 1] == 0x89 && data[pos + 2] == 0x4C && data[pos + 3] == 0x24 &&
             data[pos + 4] == 0x08 && data[pos + 5] == 0x48 && data[pos + 6] == 0x83 && data[pos + 7] == 0xEC &&
             data[pos + 8] == 0x38 && data[pos + 9] == 0x48 && data[pos + 10] == 0x8B && data[pos + 11] == 0xC2 &&
             data[pos + 12] == 0x49 && data[pos + 13] == 0x8B && data[pos + 14] == 0xD0) {
             fn_rawrunprotected = pos;
-            for (std::size_t i = 0; i + 1 < funcs.size(); ++i) {
-                if (funcs[i].BeginAddress == fn_rawrunprotected) {
-                    fn_lua_throw = funcs[i + 1].BeginAddress;
+            for (std::uint32_t k = pos + 0x18; k + 4 <= std::min(pos + 0x60, t_end); ++k) {
+                if (data[k] == 0x48 && data[k + 1] == 0x83 && data[k + 2] == 0xEC && data[k + 3] == 0x58) {
+                    fn_lua_throw = k;
+                    for (std::uint32_t c = k; c + 5 <= std::min(k + 0x120, t_end); ++c) {
+                        if (data[c] == 0xE8) {
+                            std::int32_t rel = 0;
+                            std::memcpy(&rel, data.data() + c + 1, 4);
+                            const std::int64_t tgt = static_cast<std::int64_t>(c) + 5 + rel;
+                            if (tgt >= 0x24E2000 && tgt <= 0x24E5000) {
+                                fn_runerrorL = static_cast<std::uint32_t>(tgt);
+                                break;
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -1050,13 +1079,10 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            // Luau_Execute: largest function in [fn_exec_step - 0x1000, fn_exec_step)
-            std::uint32_t max_pre_sz = 0;
+            // Luau_Execute: closest function before ExecuteSingleStep with size >= 0x200
             for (const auto& rf : funcs) {
                 if (rf.BeginAddress + 0x1000 >= fn_exec_step && rf.BeginAddress < fn_exec_step) {
-                    const std::uint32_t sz = rf.EndAddress - rf.BeginAddress;
-                    if (sz > max_pre_sz) {
-                        max_pre_sz = sz;
+                    if (rf.EndAddress - rf.BeginAddress >= 0x200) {
                         fn_luau_exec = rf.BeginAddress;
                     }
                 }
@@ -1149,7 +1175,7 @@ int main(int argc, char** argv) {
     auto luau_tables = discover_luau_tables(data, img_base, *text_sec, *rdata_sec);
     std::size_t total_luau_fns = 0;
     std::map<std::string, std::uint32_t> luaopen_funcs;
-    std::uint32_t lua_dummy_node = 0, lua_nil_obj = 0, fn_luac_step = 0;
+    std::uint32_t lua_dummy_node = 0, lua_nil_obj = 0, fn_luac_step = 0, fn_gc_step = 0, fn_lua_clock = 0;
     for (const auto& lt : luau_tables) {
         total_luau_fns += lt.funcs.size();
         if (lt.lib_name == "Base" && fn_luac_step == 0) {
@@ -1166,6 +1192,15 @@ int main(int argc, char** argv) {
                         const std::int64_t tgt = static_cast<std::int64_t>(pos) + 5 + rel;
                         if (tgt >= 0x24E0000 && tgt <= 0x24E5000 && fn_luac_step == 0) {
                             fn_luac_step = static_cast<std::uint32_t>(tgt);
+                            for (std::uint32_t k = fn_luac_step; k + 5 <= std::min(fn_luac_step + 0x100, t_end); ++k) {
+                                if (data[k] == 0xE8) {
+                                    std::int32_t r2 = 0;
+                                    std::memcpy(&r2, data.data() + k + 1, 4);
+                                    const std::int64_t t2 = static_cast<std::int64_t>(k) + 5 + r2;
+                                    if (t2 >= 0x2540000 && t2 <= 0x2550000 && fn_lua_clock == 0) fn_lua_clock = static_cast<std::uint32_t>(t2);
+                                    if (t2 >= 0x24E0000 && t2 < fn_luac_step && fn_gc_step == 0) fn_gc_step = static_cast<std::uint32_t>(t2);
+                                }
+                            }
                         }
                     }
                 }
@@ -1261,21 +1296,25 @@ int main(int argc, char** argv) {
         if (fn_fire_prox) hpp << "    inline const uintptr_t FireProximityPrompt = REBASE(0x" << fn_fire_prox << ");\n";
         if (fn_lua_throw) hpp << "    inline const uintptr_t LuaD_throw = REBASE(0x" << fn_lua_throw << ");\n";
         if (fn_rawrunprotected) hpp << "    inline const uintptr_t luaD_rawrunprotected = REBASE(0x" << fn_rawrunprotected << ");\n";
+        if (fn_runerrorL) hpp << "    inline const uintptr_t luaG_runerrorL = REBASE(0x" << fn_runerrorL << ");\n";
+        if (fn_lua_clock) hpp << "    inline const uintptr_t lua_clock = REBASE(0x" << fn_lua_clock << ");\n";
         hpp << "\n";
 
-        if (fn_get_caps) {
+        if (fn_get_caps || rbx_identity_ptr) {
             hpp << "    namespace RobloxThread {\n";
-            hpp << "        inline const uintptr_t GetCapabilities = REBASE(0x" << fn_get_caps << ");\n";
+            if (rbx_identity_ptr) hpp << "        inline const uintptr_t IdentityPtr = REBASE(0x" << rbx_identity_ptr << ");\n";
+            if (fn_get_caps) hpp << "        inline const uintptr_t GetCapabilities = REBASE(0x" << fn_get_caps << ");\n";
             hpp << "    } // namespace RobloxThread\n\n";
         }
 
-        if (luau_global_states_off || luau_enc_state_off || fn_luau_exec || fn_exec_step || fn_luac_step || lua_dummy_node || lua_nil_obj || fn_checkstack || fn_pushfstring) {
+        if (luau_global_states_off || luau_enc_state_off || fn_luau_exec || fn_exec_step || fn_luac_step || fn_gc_step || lua_dummy_node || lua_nil_obj || fn_checkstack || fn_pushfstring) {
             hpp << "    namespace Luau {\n";
             if (luau_global_states_off) hpp << "        inline constexpr uintptr_t GlobalStates = 0x" << luau_global_states_off << ";\n";
             if (luau_enc_state_off) hpp << "        inline constexpr uintptr_t EncryptedState = 0x" << luau_enc_state_off << ";\n";
             if (fn_luau_exec) hpp << "        inline const uintptr_t Luau_Execute = REBASE(0x" << fn_luau_exec << ");\n";
             if (fn_exec_step) hpp << "        inline const uintptr_t ExecuteSingleStep = REBASE(0x" << fn_exec_step << ");\n";
             if (fn_luac_step) hpp << "        inline const uintptr_t LuaC_Step = REBASE(0x" << fn_luac_step << ");\n";
+            if (fn_gc_step) hpp << "        inline const uintptr_t GcStep = REBASE(0x" << fn_gc_step << ");\n";
             if (lua_nil_obj) hpp << "        inline const uintptr_t LuaO_NilObject = REBASE(0x" << lua_nil_obj << ");\n";
             if (lua_dummy_node) hpp << "        inline const uintptr_t LuaH_DummyNode = REBASE(0x" << lua_dummy_node << ");\n";
             if (fn_checkstack) hpp << "        inline const uintptr_t lua_checkstack = REBASE(0x" << fn_checkstack << ");\n";
@@ -1298,8 +1337,14 @@ int main(int argc, char** argv) {
             };
             bool any_ff = false;
             for (const char* kf : key_fflags) if (fflag_map.count(kf)) any_ff = true;
-            if (any_ff) {
+            if (any_ff || f_vt_int || f_vt_dyn_int || f_vt_str || f_vt_bool || f_vt_dyn_bool || f_vt_chan) {
                 hpp << "    namespace Flags {\n";
+                if (f_vt_int) hpp << "        inline const uintptr_t ValueGetSetIntVftable = REBASE(0x" << f_vt_int << ");\n";
+                if (f_vt_dyn_int) hpp << "        inline const uintptr_t ValueGetSetDynamicIntVftable = REBASE(0x" << f_vt_dyn_int << ");\n";
+                if (f_vt_str) hpp << "        inline const uintptr_t ValueGetSetStringVftable = REBASE(0x" << f_vt_str << ");\n";
+                if (f_vt_bool) hpp << "        inline const uintptr_t ValueGetSetBoolVftable = REBASE(0x" << f_vt_bool << ");\n";
+                if (f_vt_dyn_bool) hpp << "        inline const uintptr_t ValueGetSetDynamicBoolVftable = REBASE(0x" << f_vt_dyn_bool << ");\n";
+                if (f_vt_chan) hpp << "        inline const uintptr_t ValueGetSetChannelVftable = REBASE(0x" << f_vt_chan << ");\n";
                 for (const char* kf : key_fflags) {
                     if (fflag_map.count(kf)) {
                         hpp << "        inline const uintptr_t " << kf << " = REBASE(0x" << fflag_map[kf] << ");\n";
