@@ -455,7 +455,8 @@ static void run_fault_cluster(UcInstance& inst,
                               const std::vector<std::uint8_t>& client_bytes,
                               std::uint32_t rva,
                               int attempts,
-                              std::size_t max_insns = 1000000) {
+                              std::size_t max_insns = 1000000,
+                              std::uint64_t access_type = 8) {
     uc_engine* uc = inst.uc;
     const std::uint64_t ravasp = kStackBase + 0x80000;
     const std::uint64_t ret_addr = cfg.dll_base + cfg.ret1;
@@ -470,7 +471,7 @@ static void run_fault_cluster(UcInstance& inst,
     std::vector<std::uint8_t> a1(0x98, 0);
     *reinterpret_cast<std::uint32_t*>(a1.data() + 0x00) = 0xC0000005;
     *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 2;
-    *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = 8;
+    *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = access_type;
 
     const std::vector<std::uint8_t> zero_stack(0x100000, 0);
 
@@ -1007,18 +1008,15 @@ int main(int argc, char* argv[]) {
                 const std::uint32_t p = missed2[i];
                 UcInstance inst;
                 if (!init_uc_env(inst, cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr)) continue;
-                for (const std::uint32_t probe_off : {0x0u, 0x80u, 0x800u}) {
-                    uc_mem_write(inst.uc, cfg.secret_base + p, client_bytes.data() + p, 0x1000);
-                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, p + probe_off, 4, 4000000);
-                    std::vector<std::uint8_t> page_buf(0x1000);
-                    if (uc_mem_read(inst.uc, cfg.secret_base + p, page_buf.data(), 0x1000) == UC_ERR_OK) {
-                        const double new_ent = calc_entropy(page_buf.data(), 0x1000);
-                        std::lock_guard<std::mutex> lock(out_mtx);
-                        const double old_ent = calc_entropy(out_bytes.data() + p, 0x1000);
-                        if (new_ent < old_ent && new_ent <= 7.2) {
-                            std::memcpy(out_bytes.data() + p, page_buf.data(), 0x1000);
-                            break;
-                        }
+                uc_mem_write(inst.uc, cfg.secret_base + p, client_bytes.data() + p, 0x1000);
+                run_fault_cluster(inst, cfg, h_bytes, client_bytes, p, 2, 1000000, 8ULL);
+                std::vector<std::uint8_t> page_buf(0x1000);
+                if (uc_mem_read(inst.uc, cfg.secret_base + p, page_buf.data(), 0x1000) == UC_ERR_OK) {
+                    const double new_ent = calc_entropy(page_buf.data(), 0x1000);
+                    std::lock_guard<std::mutex> lock(out_mtx);
+                    const double old_ent = calc_entropy(out_bytes.data() + p, 0x1000);
+                    if (new_ent < old_ent && new_ent <= 7.2) {
+                        std::memcpy(out_bytes.data() + p, page_buf.data(), 0x1000);
                     }
                 }
             }
