@@ -3,6 +3,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <tlhelp32.h>
 #include <capstone/capstone.h>
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -262,6 +264,183 @@ std::vector<RttiVtable> discover_rtti_vtables(const std::vector<std::uint8_t>& d
     return out;
 }
 
+bool find_roblox_live(DWORD& out_pid, std::uint64_t& out_base) {
+    out_pid = 0;
+    out_base = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"RobloxPlayerBeta.exe") == 0) {
+                out_pid = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    if (!out_pid) return false;
+
+    HANDLE msnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, out_pid);
+    if (msnap == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(msnap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, L"RobloxPlayerBeta.exe") == 0) {
+                out_base = reinterpret_cast<std::uint64_t>(me.modBaseAddr);
+                break;
+            }
+        } while (Module32NextW(msnap, &me));
+    }
+    CloseHandle(msnap);
+    return out_base != 0;
+}
+
+std::string read_live_cstr(HANDLE proc, std::uint64_t addr) {
+    if (addr < 0x10000ULL || addr > 0x7FFFFFFFFFFFULL) return {};
+    char buf[128]{};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(addr), buf, sizeof(buf) - 1, &got) || got == 0) return {};
+    buf[got] = '\0';
+    std::size_t len = std::strlen(buf);
+    if (len < 1 || len > 100) return {};
+    for (std::size_t i = 0; i < len; ++i) {
+        if (static_cast<unsigned char>(buf[i]) < 0x20 || static_cast<unsigned char>(buf[i]) >= 0x7F) return {};
+    }
+    return std::string(buf, len);
+}
+
+std::uint64_t read_live_u64(HANDLE proc, std::uint64_t addr) {
+    std::uint64_t v = 0;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(addr), &v, sizeof(v), &got) || got != sizeof(v)) return 0;
+    return v;
+}
+
+std::map<std::string, std::map<std::string, std::uint32_t>> discover_property_offsets(
+    const std::vector<std::uint8_t>& data,
+    std::uint64_t img_base,
+    const PeSectionInfo& text_sec,
+    const PeSectionInfo& rdata_sec,
+    const PeSectionInfo& data_sec,
+    CapstoneApi& cs,
+    csh cs_handle) {
+    std::map<std::string, std::map<std::string, std::uint32_t>> result;
+
+    DWORD pid = 0;
+    std::uint64_t live_base = 0;
+    if (!find_roblox_live(pid, live_base)) return result;
+
+    HANDLE proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!proc) return result;
+
+    // 1. Find all TypedPropertyDescriptor vtable RVAs in .rdata (vt[1] starts with 48 8B 89 B8 00 00 00)
+    std::unordered_set<std::uint64_t> prop_vt_vas;
+    const std::uint32_t r_end = std::min<std::uint32_t>(rdata_sec.va + rdata_sec.vsz, static_cast<std::uint32_t>(data.size()));
+    const std::uint32_t t_end = std::min<std::uint32_t>(text_sec.va + text_sec.vsz, static_cast<std::uint32_t>(data.size()));
+    for (std::uint32_t rva = rdata_sec.va; rva + 24 <= r_end; rva += 8) {
+        std::uint64_t vt1 = 0;
+        std::memcpy(&vt1, data.data() + rva + 8, 8);
+        if (vt1 < img_base + text_sec.va || vt1 >= img_base + t_end) continue;
+        const std::uint32_t fn_rva = static_cast<std::uint32_t>(vt1 - img_base);
+        if (fn_rva + 7 <= t_end &&
+            data[fn_rva] == 0x48 && data[fn_rva + 1] == 0x8B && data[fn_rva + 2] == 0x89 &&
+            data[fn_rva + 3] == 0xB8 && data[fn_rva + 4] == 0x00 && data[fn_rva + 5] == 0x00 && data[fn_rva + 6] == 0x00) {
+            prop_vt_vas.insert(live_base + rva);
+        }
+    }
+
+    // 2. Read live .data section
+    std::vector<std::uint8_t> live_data(data_sec.vsz, 0);
+    for (std::uint32_t off = 0; off < data_sec.vsz; off += 0x1000) {
+        const std::uint32_t sz = std::min<std::uint32_t>(0x1000, data_sec.vsz - off);
+        SIZE_T got = 0;
+        ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(live_base + data_sec.va + off), live_data.data() + off, sz, &got);
+    }
+
+    // 3. Walk every PropertyDescriptor in live .data
+    const std::uint32_t live_size_est = rdata_sec.va + rdata_sec.vsz + 0x2000000;
+    for (std::uint32_t off = 0; off + 0xC0 <= data_sec.vsz; off += 8) {
+        std::uint64_t vt = 0;
+        std::memcpy(&vt, live_data.data() + off, 8);
+        if (!prop_vt_vas.count(vt)) continue;
+
+        std::uint64_t prop_name_ptr = 0, cls_desc_ptr = 0, gs_ptr = 0;
+        std::memcpy(&prop_name_ptr, live_data.data() + off + 0x08, 8);
+        std::memcpy(&cls_desc_ptr, live_data.data() + off + 0x30, 8);
+        std::memcpy(&gs_ptr, live_data.data() + off + 0xB8, 8);
+        if (!prop_name_ptr || !cls_desc_ptr || !gs_ptr) continue;
+
+        const std::string prop_name = read_live_cstr(proc, prop_name_ptr);
+        if (prop_name.empty()) continue;
+        const std::uint64_t cls_name_ptr = read_live_u64(proc, cls_desc_ptr + 0x08);
+        const std::string cls_name = read_live_cstr(proc, cls_name_ptr);
+        if (cls_name.empty()) continue;
+
+        const std::uint64_t gs_vt = read_live_u64(proc, gs_ptr);
+        const std::uint64_t wrapper_va = read_live_u64(proc, gs_vt + 0x18); // gs_vt[3]
+        const std::uint64_t getter_va = read_live_u64(proc, gs_ptr + 0x08); // GetSet+8
+        if (getter_va < live_base + text_sec.va || getter_va >= live_base + t_end) continue;
+
+        std::uint32_t sub_off = 0;
+        if (wrapper_va >= live_base + text_sec.va && wrapper_va < live_base + t_end) {
+            const std::uint32_t wr_rva = static_cast<std::uint32_t>(wrapper_va - live_base);
+            cs_insn* insns = nullptr;
+            const size_t cnt = cs.disasm(cs_handle, data.data() + wr_rva, std::min<std::size_t>(48, t_end - wr_rva), wr_rva, 0, &insns);
+            if (cnt > 0 && insns) {
+                for (size_t i = 0; i < cnt; ++i) {
+                    const cs_insn& ins = insns[i];
+                    if (std::strcmp(ins.mnemonic, "lea") == 0 && ins.detail && ins.detail->x86.op_count == 2) {
+                        const auto& op0 = ins.detail->x86.operands[0];
+                        const auto& op1 = ins.detail->x86.operands[1];
+                        if (op0.type == X86_OP_REG && op0.reg == X86_REG_RCX && op1.type == X86_OP_MEM &&
+                            (op1.mem.base == X86_REG_RDX || op1.mem.base == X86_REG_RCX) &&
+                            op1.mem.disp > 0 && op1.mem.disp < 0x2000) {
+                            sub_off = static_cast<std::uint32_t>(op1.mem.disp);
+                            break;
+                        }
+                    }
+                    if (std::strcmp(ins.mnemonic, "jmp") == 0 || std::strcmp(ins.mnemonic, "ret") == 0) break;
+                }
+                cs.free(insns, cnt);
+            }
+        }
+
+        const std::uint32_t gt_rva = static_cast<std::uint32_t>(getter_va - live_base);
+        std::uint32_t field_off = 0;
+        bool found_field = false;
+        cs_insn* insns = nullptr;
+        const size_t cnt = cs.disasm(cs_handle, data.data() + gt_rva, std::min<std::size_t>(64, t_end - gt_rva), gt_rva, 0, &insns);
+        if (cnt > 0 && insns) {
+            for (size_t i = 0; i < cnt; ++i) {
+                const cs_insn& ins = insns[i];
+                if (ins.detail) {
+                    for (std::uint8_t op_i = 0; op_i < ins.detail->x86.op_count; ++op_i) {
+                        const auto& op = ins.detail->x86.operands[op_i];
+                        if (op.type == X86_OP_MEM && op.mem.base == X86_REG_RCX &&
+                            op.mem.disp >= 0x8 && op.mem.disp < 0x2000) {
+                            field_off = static_cast<std::uint32_t>(op.mem.disp);
+                            found_field = true;
+                            break;
+                        }
+                    }
+                }
+                if (found_field || std::strcmp(ins.mnemonic, "ret") == 0) break;
+            }
+            cs.free(insns, cnt);
+        }
+
+        if (found_field) {
+            result[cls_name].try_emplace(prop_name, sub_off + field_off);
+        }
+    }
+    (void)live_size_est;
+    CloseHandle(proc);
+    return result;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -399,6 +578,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // 4. Discover live PropertyDescriptor offsets (rbxoffsets.hpp)
+    auto prop_offsets = discover_property_offsets(data, img_base, *text_sec, *rdata_sec, *data_sec, cs, handle);
     cs.close(&handle);
 
     // Select key RBX VTables for offsets.hpp
@@ -525,6 +706,29 @@ int main(int argc, char** argv) {
         }
         vfs << "    } // namespace AllRbxVTables\n} // namespace Offsets\n";
         std::cout << "[+] Wrote: " << vt_path.string() << " (" << std::dec << rbx_vts.size() << " RBX VTables)\n";
+    }
+
+    // Write derived class property offsets to rbxoffsets.hpp
+    if (!prop_offsets.empty()) {
+        const fs::path rbx_path = out_dir / "rbxoffsets.hpp";
+        std::size_t total_props = 0;
+        for (const auto& [cls, props] : prop_offsets) total_props += props.size();
+        std::ofstream rfs(rbx_path);
+        rfs << "#pragma once\n#include <cstdint>\n\n";
+        rfs << "// Auto-generated by offset_dumper.exe (" << total_props << " derived property offsets across "
+            << prop_offsets.size() << " classes)\n\n";
+        rfs << "namespace Offsets {\n";
+        for (const auto& [cls, props] : prop_offsets) {
+            rfs << "    namespace " << sanitize_ident(cls) << " {\n";
+            for (const auto& [pname, poff] : props) {
+                rfs << "        inline constexpr std::uint32_t " << sanitize_ident(pname)
+                    << " = 0x" << std::hex << poff << ";\n";
+            }
+            rfs << "    } // namespace " << sanitize_ident(cls) << "\n";
+        }
+        rfs << "} // namespace Offsets\n";
+        std::cout << "[+] Wrote: " << rbx_path.string() << " (" << std::dec << total_props
+                  << " offsets across " << prop_offsets.size() << " classes)\n";
     }
 
     std::cout << "[+] Wrote: " << hpp_path.string() << "\n";
