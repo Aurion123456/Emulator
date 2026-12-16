@@ -623,6 +623,72 @@ static std::uint32_t rebase_pe64(std::vector<std::uint8_t>& img, std::uint64_t n
     return applied;
 }
 
+static std::uint32_t rebuild_pdata(std::vector<std::uint8_t>& img,
+                                   std::uint32_t text_rva,
+                                   std::uint32_t text_end) {
+    if (img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    if (nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress != 0) return 0;
+
+    const std::size_t hdr_needed = static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) +
+                                   static_cast<std::size_t>(nt->FileHeader.NumberOfSections + 1) * sizeof(IMAGE_SECTION_HEADER);
+    if (hdr_needed > nt->OptionalHeader.SizeOfHeaders) return 0;
+
+    // Collect 16-byte aligned function starts after CC/90 padding runs in .text
+    std::vector<std::uint32_t> starts;
+    starts.push_back(text_rva);
+    const std::uint32_t limit = std::min<std::uint32_t>(text_end, static_cast<std::uint32_t>(img.size()));
+    for (std::uint32_t p = text_rva + 16; p + 16 <= limit; p += 16) {
+        if ((img[p - 1] == 0xCC && img[p - 2] == 0xCC) || (img[p - 1] == 0x90 && img[p - 2] == 0x90)) {
+            if (img[p] != 0xCC && img[p] != 0x90 && img[p] != 0x00) {
+                starts.push_back(p);
+            }
+        }
+    }
+    if (starts.size() < 2) return 0;
+
+    const std::uint32_t pdata_va = static_cast<std::uint32_t>((img.size() + 0xFFFULL) & ~0xFFFULL);
+    const std::uint32_t rt_bytes = static_cast<std::uint32_t>(starts.size() * sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY));
+    const std::uint32_t unwind_rva = pdata_va + rt_bytes;
+    const std::uint32_t pdata_vsize = rt_bytes + 4;
+    const std::uint32_t pdata_aligned = (pdata_vsize + 0xFFFU) & ~0xFFFU;
+
+    img.resize(pdata_va + pdata_aligned, 0);
+    auto* rt = reinterpret_cast<IMAGE_RUNTIME_FUNCTION_ENTRY*>(img.data() + pdata_va);
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        const std::uint32_t begin_rva = starts[i];
+        std::uint32_t end_rva = (i + 1 < starts.size()) ? starts[i + 1] : limit;
+        while (end_rva > begin_rva && (img[end_rva - 1] == 0xCC || img[end_rva - 1] == 0x90)) {
+            --end_rva;
+        }
+        if (end_rva <= begin_rva) end_rva = begin_rva + 1;
+        rt[i].BeginAddress = begin_rva;
+        rt[i].EndAddress = end_rva;
+        rt[i].UnwindInfoAddress = unwind_rva;
+    }
+    // Minimal UNWIND_INFO: Version=1, Flags=0, SizeOfProlog=0, CountOfCodes=0
+    img[unwind_rva] = 0x01;
+
+    dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    const WORD idx = nt->FileHeader.NumberOfSections;
+    std::memset(&sec[idx], 0, sizeof(IMAGE_SECTION_HEADER));
+    std::memcpy(sec[idx].Name, ".pdata", 6);
+    sec[idx].Misc.VirtualSize = pdata_vsize;
+    sec[idx].VirtualAddress = pdata_va;
+    sec[idx].SizeOfRawData = pdata_vsize;
+    sec[idx].PointerToRawData = pdata_va;
+    sec[idx].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    nt->FileHeader.NumberOfSections = idx + 1;
+    nt->OptionalHeader.SizeOfImage = pdata_va + pdata_aligned;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_va;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = rt_bytes;
+    return static_cast<std::uint32_t>(starts.size());
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -780,6 +846,10 @@ int main(int argc, char* argv[]) {
         auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(out_bytes.data() + dos->e_lfanew);
         nt->OptionalHeader.AddressOfEntryPoint = real_ep;
         std::cout << "[+] Resolved MSVC EntryPoint: 0x" << std::hex << real_ep << std::dec << "\n";
+    }
+    const std::uint32_t pdata_cnt = rebuild_pdata(out_bytes, cfg.text_rva, cfg.text_end);
+    if (pdata_cnt > 0) {
+        std::cout << "[+] Rebuilt .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
     }
 
     std::ofstream ofs(out_path, std::ios::binary);

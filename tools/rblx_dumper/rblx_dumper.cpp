@@ -1525,6 +1525,19 @@ static std::uint32_t reconstruct_iat(std::vector<std::uint8_t>& image,
                 export_map[va] = {m.name, std::move(fn_name)};
             }
         }
+
+        // Also index ordinal-only exports not covered by AddressOfNames
+        for (DWORD ord_idx = 0; ord_idx < exp_dir->NumberOfFunctions; ++ord_idx) {
+            if (funcs_raw + (ord_idx + 1) * 4 > fsz) break;
+            std::uint32_t fn_rva = 0;
+            std::memcpy(&fn_rva, dll.data() + funcs_raw + ord_idx * 4, 4);
+            if (fn_rva == 0) continue;
+            if (fn_rva >= exp_dir_dd.VirtualAddress && fn_rva < exp_dir_dd.VirtualAddress + exp_dir_dd.Size) continue;
+            std::uintptr_t va = m.base + fn_rva;
+            if (export_map.find(va) == export_map.end()) {
+                export_map[va] = {m.name, "ord_" + std::to_string(exp_dir->Base + ord_idx)};
+            }
+        }
     }
     if (export_map.empty()) return 0;
 
