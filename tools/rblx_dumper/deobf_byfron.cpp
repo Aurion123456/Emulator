@@ -134,6 +134,145 @@ std::vector<std::uint32_t> find_seeds(const std::vector<std::uint8_t>& data,
     return sorted_seeds;
 }
 
+std::uint32_t rebase_dll_pe64(std::vector<std::uint8_t>& img,
+                              const std::vector<PeSectionInfo>& secs,
+                              std::uint64_t new_base) {
+    if (img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    const std::uint64_t old_base = nt->OptionalHeader.ImageBase;
+    if (old_base == new_base) return 0;
+
+    const std::uint64_t delta = new_base - old_base;
+    const std::uint64_t img_end = old_base + nt->OptionalHeader.SizeOfImage;
+    std::unordered_set<std::uint32_t> patched_rvas;
+    std::uint32_t applied = 0;
+
+    const auto& rel_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (rel_dir.VirtualAddress != 0 && rel_dir.Size != 0) {
+        std::uint32_t cur = rel_dir.VirtualAddress;
+        const std::uint32_t end = std::min<std::uint32_t>(cur + rel_dir.Size, static_cast<std::uint32_t>(img.size()));
+        while (cur + 8 <= end) {
+            std::uint32_t page_rva = 0, blk_sz = 0;
+            std::memcpy(&page_rva, img.data() + cur, 4);
+            std::memcpy(&blk_sz, img.data() + cur + 4, 4);
+            if (blk_sz < 8 || cur + blk_sz > end) break;
+            const std::uint32_t count = (blk_sz - 8) / 2;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                std::uint16_t entry = 0;
+                std::memcpy(&entry, img.data() + cur + 8 + i * 2, 2);
+                if ((entry >> 12) == IMAGE_REL_BASED_DIR64) {
+                    const std::uint32_t rva = page_rva + (entry & 0xFFFU);
+                    if (rva + 8 <= img.size() && patched_rvas.insert(rva).second) {
+                        std::uint64_t val = 0;
+                        std::memcpy(&val, img.data() + rva, 8);
+                        val += delta;
+                        std::memcpy(img.data() + rva, &val, 8);
+                        ++applied;
+                    }
+                }
+            }
+            cur += blk_sz;
+        }
+    }
+
+    for (const auto& s : secs) {
+        if (s.name == ".rdata" || s.name == ".fptable" || s.name == ".data") {
+            const std::size_t max_off = (s.ra + s.vsz <= img.size()) ? s.vsz : (img.size() > s.ra ? img.size() - s.ra : 0);
+            for (std::size_t off = 0; off + 8 <= max_off; off += 8) {
+                const std::uint32_t rva = static_cast<std::uint32_t>(s.ra + off);
+                if (patched_rvas.count(rva)) continue;
+                std::uint64_t ptr = 0;
+                std::memcpy(&ptr, img.data() + rva, sizeof(ptr));
+                if (ptr >= old_base && ptr < img_end) {
+                    ptr += delta;
+                    std::memcpy(img.data() + rva, &ptr, sizeof(ptr));
+                    patched_rvas.insert(rva);
+                    ++applied;
+                }
+            }
+        }
+    }
+
+    nt->OptionalHeader.ImageBase = new_base;
+    return applied;
+}
+
+std::uint32_t rebuild_byfron_pdata(std::vector<std::uint8_t>& img,
+                                   std::uint32_t byf_va,
+                                   std::uint32_t byf_vsz,
+                                   const std::vector<std::uint8_t>& visited,
+                                   const std::vector<std::uint32_t>& func_seeds) {
+    if (img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    const std::size_t hdr_needed = static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) +
+                                   static_cast<std::size_t>(nt->FileHeader.NumberOfSections + 1) * sizeof(IMAGE_SECTION_HEADER);
+    if (hdr_needed > nt->OptionalHeader.SizeOfHeaders) return 0;
+
+    std::unordered_set<std::uint32_t> start_set;
+    const auto& exc_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (exc_dir.VirtualAddress != 0 && exc_dir.Size >= sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY)) {
+        const std::uint32_t cnt = exc_dir.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+        for (std::uint32_t i = 0; i < cnt; ++i) {
+            const std::size_t off = exc_dir.VirtualAddress + i * sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+            if (off + sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY) > img.size()) break;
+            IMAGE_RUNTIME_FUNCTION_ENTRY rf{};
+            std::memcpy(&rf, img.data() + off, sizeof(rf));
+            if (rf.BeginAddress >= byf_va && rf.BeginAddress < byf_va + byf_vsz) {
+                start_set.insert(rf.BeginAddress);
+            }
+        }
+    }
+    for (std::uint32_t s : func_seeds) {
+        if (s >= byf_va && s < byf_va + byf_vsz && visited[s - byf_va] != 0) {
+            start_set.insert(s);
+        }
+    }
+    if (start_set.size() < 2) return 0;
+
+    std::vector<std::uint32_t> starts(start_set.begin(), start_set.end());
+    std::sort(starts.begin(), starts.end());
+
+    const std::uint32_t limit = std::min<std::uint32_t>(byf_va + byf_vsz, static_cast<std::uint32_t>(img.size()));
+    const std::uint32_t pdata_va = static_cast<std::uint32_t>((img.size() + 0xFFFULL) & ~0xFFFULL);
+    const std::uint32_t rt_bytes = static_cast<std::uint32_t>(starts.size() * sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY));
+    const std::uint32_t unwind_rva = pdata_va + rt_bytes;
+    const std::uint32_t pdata_vsize = rt_bytes + 4;
+    const std::uint32_t pdata_aligned = (pdata_vsize + 0xFFFU) & ~0xFFFU;
+
+    img.resize(pdata_va + pdata_aligned, 0);
+    auto* rt = reinterpret_cast<IMAGE_RUNTIME_FUNCTION_ENTRY*>(img.data() + pdata_va);
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        const std::uint32_t begin_rva = starts[i];
+        std::uint32_t end_rva = (i + 1 < starts.size()) ? starts[i + 1] : limit;
+        while (end_rva > begin_rva && (img[end_rva - 1] == 0xCC || img[end_rva - 1] == 0x90)) --end_rva;
+        if (end_rva <= begin_rva) end_rva = begin_rva + 1;
+        rt[i].BeginAddress = begin_rva;
+        rt[i].EndAddress = end_rva;
+        rt[i].UnwindInfoAddress = unwind_rva;
+    }
+    img[unwind_rva] = 0x01;
+
+    dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    const WORD idx = nt->FileHeader.NumberOfSections;
+    std::memset(&sec[idx], 0, sizeof(IMAGE_SECTION_HEADER));
+    std::memcpy(sec[idx].Name, ".pdata", 6);
+    sec[idx].Misc.VirtualSize = pdata_vsize;
+    sec[idx].VirtualAddress = pdata_va;
+    sec[idx].SizeOfRawData = pdata_aligned;
+    sec[idx].PointerToRawData = pdata_va;
+    sec[idx].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    nt->FileHeader.NumberOfSections = idx + 1;
+    nt->OptionalHeader.SizeOfImage = pdata_va + pdata_aligned;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_va;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = rt_bytes;
+    return static_cast<std::uint32_t>(starts.size());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -291,6 +430,7 @@ int main(int argc, char** argv) {
     cs.close(&handle);
 
     std::size_t reachable_bytes = 0;
+    std::vector<std::uint32_t> func_seeds = seeds;
     for (std::uint32_t i = 0; i < byf_vsz; ++i) {
         if (visited[i] != 0) {
             ++reachable_bytes;
@@ -299,6 +439,15 @@ int main(int argc, char** argv) {
         }
     }
     const std::size_t junk_bytes = byf_vsz - reachable_bytes;
+
+    const std::uint32_t relocs = rebase_dll_pe64(data, secs, 0x180000000ULL);
+    if (relocs > 0) {
+        std::cout << "[+] Rebased DLL to 0x180000000 (" << relocs << " pointer/reloc fixes).\n";
+    }
+    const std::uint32_t pdata_cnt = rebuild_byfron_pdata(data, byf_va, byf_vsz, visited, func_seeds);
+    if (pdata_cnt > 0) {
+        std::cout << "[+] Rebuilt .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+    }
 
     std::ofstream ofs(out_path, std::ios::binary);
     if (!ofs) {
