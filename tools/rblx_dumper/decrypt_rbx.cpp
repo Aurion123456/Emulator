@@ -453,7 +453,8 @@ static void run_fault_cluster(UcInstance& inst,
                               const std::vector<std::uint8_t>& h_bytes,
                               const std::vector<std::uint8_t>& client_bytes,
                               std::uint32_t rva,
-                              int attempts) {
+                              int attempts,
+                              std::size_t max_insns = 1000000) {
     uc_engine* uc = inst.uc;
     const std::uint64_t ravasp = kStackBase + 0x80000;
     const std::uint64_t ret_addr = cfg.dll_base + cfg.ret1;
@@ -507,7 +508,7 @@ static void run_fault_cluster(UcInstance& inst,
         uc_reg_write(uc, UC_X86_REG_RCX, &rcx);
         uc_reg_write(uc, UC_X86_REG_RDX, &rdx);
 
-        uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, 1000000);
+        uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, max_insns);
 
         std::uint8_t out16[16]{};
         uc_mem_read(uc, cfg.secret_base + rva, out16, 16);
@@ -564,6 +565,62 @@ static bool auto_resolve_handlers(DecryptConfig& cfg,
         }
     }
     return false;
+}
+
+static std::uint32_t resolve_msvc_entrypoint(const std::vector<std::uint8_t>& img,
+                                             std::uint32_t text_rva,
+                                             std::uint32_t text_end) {
+    const std::uint32_t limit = std::min<std::uint32_t>(text_end, static_cast<std::uint32_t>(img.size()));
+    for (std::uint32_t pos = text_rva; pos + 14 <= limit; ++pos) {
+        if (img[pos] == 0x48 && img[pos + 1] == 0x83 && img[pos + 2] == 0xEC && img[pos + 3] == 0x28 && img[pos + 4] == 0xE8 &&
+            img[pos + 9] == 0x48 && img[pos + 10] == 0x83 && img[pos + 11] == 0xC4 && img[pos + 12] == 0x28 && img[pos + 13] == 0xE9) {
+            return pos;
+        }
+    }
+    return 0;
+}
+
+static std::uint32_t rebase_pe64(std::vector<std::uint8_t>& img, std::uint64_t new_base) {
+    if (img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    const std::uint64_t old_base = nt->OptionalHeader.ImageBase;
+    if (old_base == new_base) return 0;
+
+    const std::uint64_t delta = new_base - old_base;
+    const auto& rel_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (rel_dir.VirtualAddress == 0 || rel_dir.Size == 0) return 0;
+
+    std::uint32_t cur = rel_dir.VirtualAddress;
+    const std::uint32_t end = std::min<std::uint32_t>(cur + rel_dir.Size, static_cast<std::uint32_t>(img.size()));
+    std::uint32_t applied = 0;
+
+    while (cur + 8 <= end) {
+        std::uint32_t page_rva = 0, blk_sz = 0;
+        std::memcpy(&page_rva, img.data() + cur, 4);
+        std::memcpy(&blk_sz, img.data() + cur + 4, 4);
+        if (blk_sz < 8 || cur + blk_sz > end) break;
+
+        const std::uint32_t count = (blk_sz - 8) / 2;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            std::uint16_t entry = 0;
+            std::memcpy(&entry, img.data() + cur + 8 + i * 2, 2);
+            if ((entry >> 12) == IMAGE_REL_BASED_DIR64) {
+                const std::uint32_t rva = page_rva + (entry & 0xFFFU);
+                if (rva + 8 <= img.size()) {
+                    std::uint64_t val = 0;
+                    std::memcpy(&val, img.data() + rva, 8);
+                    val += delta;
+                    std::memcpy(img.data() + rva, &val, 8);
+                    ++applied;
+                }
+            }
+        }
+        cur += blk_sz;
+    }
+
+    nt->OptionalHeader.ImageBase = new_base;
+    return applied;
 }
 
 } // namespace
@@ -710,6 +767,19 @@ int main(int argc, char* argv[]) {
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < hw_threads; ++t) pool.emplace_back(worker, std::cref(missed), true);
         for (auto& th : pool) th.join();
+    }
+
+    // Rebase to standard 0x140000000 and resolve real MSVC EntryPoint
+    const std::uint32_t relocs = rebase_pe64(out_bytes, 0x140000000ULL);
+    if (relocs > 0) {
+        std::cout << "[+] Rebased PE to 0x140000000 (" << relocs << " DIR64 relocations).\n";
+    }
+    const std::uint32_t real_ep = resolve_msvc_entrypoint(out_bytes, cfg.text_rva, cfg.text_end);
+    if (real_ep != 0) {
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(out_bytes.data());
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(out_bytes.data() + dos->e_lfanew);
+        nt->OptionalHeader.AddressOfEntryPoint = real_ep;
+        std::cout << "[+] Resolved MSVC EntryPoint: 0x" << std::hex << real_ep << std::dec << "\n";
     }
 
     std::ofstream ofs(out_path, std::ios::binary);
