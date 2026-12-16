@@ -1437,6 +1437,205 @@ static std::vector<InstanceCandidate> scan_live_instances(
     return hits;
 }
 
+struct IatThunkBlock {
+    std::uint32_t first_thunk_rva = 0;
+    std::string dll_name;
+    std::vector<std::string> func_names;
+};
+
+static std::uint32_t pe_rva_to_raw(const IMAGE_NT_HEADERS64* nt, std::uint32_t rva, std::size_t file_sz) {
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        std::uint32_t start = sec[i].VirtualAddress;
+        std::uint32_t span = std::max(sec[i].Misc.VirtualSize, sec[i].SizeOfRawData);
+        if (rva >= start && rva < start + span) {
+            std::uint32_t raw = sec[i].PointerToRawData + (rva - start);
+            return (raw < file_sz) ? raw : 0;
+        }
+    }
+    return 0;
+}
+
+static std::uint32_t reconstruct_iat(std::vector<std::uint8_t>& image,
+                                     const std::vector<ModuleInfo>& modules,
+                                     const ModuleInfo* main_mod,
+                                     const std::vector<SectionSlice>& sections,
+                                     std::uint32_t& out_dll_count) {
+    out_dll_count = 0;
+    if (image.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + dos->e_lfanew);
+    const std::size_t hdr_needed = static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) +
+                                   static_cast<std::size_t>(nt->FileHeader.NumberOfSections + 1) * sizeof(IMAGE_SECTION_HEADER);
+    if (hdr_needed > nt->OptionalHeader.SizeOfHeaders) return 0;
+
+    // 1. Map live export VAs -> (dll_name, func_name) from all loaded system/dependency DLLs
+    std::unordered_map<std::uintptr_t, std::pair<std::string, std::string>> export_map;
+    for (const auto& m : modules) {
+        if (&m == main_mod) continue;
+        std::string low = to_lower(m.name);
+        if (low == "robloxplayerbeta.dll" || low == "robloxplayerbeta.exe") continue;
+
+        std::ifstream ifs(m.path, std::ios::binary | std::ios::ate);
+        if (!ifs) continue;
+        const auto fsz = static_cast<std::size_t>(ifs.tellg());
+        if (fsz < sizeof(IMAGE_DOS_HEADER)) continue;
+        ifs.seekg(0);
+        std::vector<std::uint8_t> dll(fsz);
+        ifs.read(reinterpret_cast<char*>(dll.data()), static_cast<std::streamsize>(fsz));
+
+        const auto* d_dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(dll.data());
+        if (d_dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+        const auto* d_nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(dll.data() + d_dos->e_lfanew);
+        if (d_nt->Signature != IMAGE_NT_SIGNATURE || d_nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) continue;
+
+        const auto& exp_dir_dd = d_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (exp_dir_dd.VirtualAddress == 0 || exp_dir_dd.Size == 0) continue;
+        std::uint32_t exp_raw = pe_rva_to_raw(d_nt, exp_dir_dd.VirtualAddress, fsz);
+        if (!exp_raw || exp_raw + sizeof(IMAGE_EXPORT_DIRECTORY) > fsz) continue;
+
+        const auto* exp_dir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(dll.data() + exp_raw);
+        std::uint32_t funcs_raw = pe_rva_to_raw(d_nt, exp_dir->AddressOfFunctions, fsz);
+        std::uint32_t names_raw = pe_rva_to_raw(d_nt, exp_dir->AddressOfNames, fsz);
+        std::uint32_t ords_raw = pe_rva_to_raw(d_nt, exp_dir->AddressOfNameOrdinals, fsz);
+        if (!funcs_raw || !names_raw || !ords_raw) continue;
+
+        for (DWORD i = 0; i < exp_dir->NumberOfNames; ++i) {
+            if (names_raw + (i + 1) * 4 > fsz || ords_raw + (i + 1) * 2 > fsz) break;
+            std::uint32_t name_rva = 0;
+            std::uint16_t ord = 0;
+            std::memcpy(&name_rva, dll.data() + names_raw + i * 4, 4);
+            std::memcpy(&ord, dll.data() + ords_raw + i * 2, 2);
+            if (ord >= exp_dir->NumberOfFunctions || funcs_raw + (ord + 1) * 4 > fsz) continue;
+
+            std::uint32_t fn_rva = 0;
+            std::memcpy(&fn_rva, dll.data() + funcs_raw + ord * 4, 4);
+            if (fn_rva == 0) continue;
+            // Skip forwarded exports
+            if (fn_rva >= exp_dir_dd.VirtualAddress && fn_rva < exp_dir_dd.VirtualAddress + exp_dir_dd.Size) continue;
+
+            std::uint32_t name_raw = pe_rva_to_raw(d_nt, name_rva, fsz);
+            if (!name_raw) continue;
+            std::string fn_name(reinterpret_cast<const char*>(dll.data() + name_raw));
+            if (fn_name.empty()) continue;
+
+            std::uintptr_t va = m.base + fn_rva;
+            auto it = export_map.find(va);
+            if (it == export_map.end() || (!fn_name.empty() && fn_name[0] != '_' && it->second.second[0] == '_')) {
+                export_map[va] = {m.name, std::move(fn_name)};
+            }
+        }
+    }
+    if (export_map.empty()) return 0;
+
+    // 2. Scan .rdata and .didat for live IAT thunk blocks
+    std::vector<IatThunkBlock> blocks;
+    for (const char* sec_name : {".rdata", ".didat"}) {
+        const SectionSlice* s = find_section(sections, sec_name);
+        if (!s) continue;
+        const std::uint32_t s_begin = s->rva;
+        const std::uint32_t s_end = std::min<std::uint32_t>(static_cast<std::uint32_t>(image.size()), s_begin + s->virtual_size);
+
+        IatThunkBlock cur{};
+        for (std::uint32_t rva = s_begin; rva + 8 <= s_end; rva += 8) {
+            std::uint64_t val = 0;
+            std::memcpy(&val, image.data() + rva, 8);
+            auto it = export_map.find(static_cast<std::uintptr_t>(val));
+            if (it != export_map.end()) {
+                if (cur.func_names.empty()) {
+                    cur.first_thunk_rva = rva;
+                    cur.dll_name = it->second.first;
+                    cur.func_names.push_back(it->second.second);
+                } else if (cur.dll_name == it->second.first) {
+                    cur.func_names.push_back(it->second.second);
+                } else {
+                    if (cur.func_names.size() >= 2) blocks.push_back(std::move(cur));
+                    cur = IatThunkBlock{rva, it->second.first, {it->second.second}};
+                }
+            } else {
+                if (!cur.func_names.empty()) {
+                    if (cur.func_names.size() >= 2 || val == 0) {
+                        blocks.push_back(std::move(cur));
+                    }
+                    cur = IatThunkBlock{};
+                }
+            }
+        }
+        if (!cur.func_names.empty() && cur.func_names.size() >= 2) {
+            blocks.push_back(std::move(cur));
+        }
+    }
+
+    if (blocks.empty()) return 0;
+
+    // 3. Build .idata section (IMAGE_IMPORT_DESCRIPTOR[] + ILT[] + DLL names + IMAGE_IMPORT_BY_NAME[])
+    const std::uint32_t idata_va = static_cast<std::uint32_t>((image.size() + 0xFFFULL) & ~0xFFFULL);
+    std::vector<std::uint8_t> idata;
+    const std::size_t desc_bytes = (blocks.size() + 1) * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    idata.resize(desc_bytes, 0);
+
+    std::uint32_t total_imports = 0;
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+        const auto& blk = blocks[bi];
+        total_imports += static_cast<std::uint32_t>(blk.func_names.size());
+
+        // Write DLL name
+        const std::uint32_t dll_name_rva = idata_va + static_cast<std::uint32_t>(idata.size());
+        idata.insert(idata.end(), blk.dll_name.begin(), blk.dll_name.end());
+        idata.push_back(0);
+        while ((idata.size() & 7) != 0) idata.push_back(0);
+
+        // Reserve ILT (OriginalFirstThunk)
+        const std::uint32_t ilt_off = static_cast<std::uint32_t>(idata.size());
+        const std::uint32_t ilt_rva = idata_va + ilt_off;
+        idata.resize(idata.size() + (blk.func_names.size() + 1) * 8, 0);
+
+        for (std::size_t fi = 0; fi < blk.func_names.size(); ++fi) {
+            if ((idata.size() & 1) != 0) idata.push_back(0);
+            const std::uint32_t ibn_rva = idata_va + static_cast<std::uint32_t>(idata.size());
+            idata.push_back(0); // Hint low
+            idata.push_back(0); // Hint high
+            idata.insert(idata.end(), blk.func_names[fi].begin(), blk.func_names[fi].end());
+            idata.push_back(0);
+
+            std::uint64_t thunk_val = ibn_rva;
+            std::memcpy(idata.data() + ilt_off + fi * 8, &thunk_val, 8);
+        }
+
+        IMAGE_IMPORT_DESCRIPTOR desc{};
+        desc.OriginalFirstThunk = ilt_rva;
+        desc.Name = dll_name_rva;
+        desc.FirstThunk = blk.first_thunk_rva;
+        std::memcpy(idata.data() + bi * sizeof(IMAGE_IMPORT_DESCRIPTOR), &desc, sizeof(desc));
+    }
+
+    const std::uint32_t idata_vsize = static_cast<std::uint32_t>(idata.size());
+    const std::uint32_t idata_aligned = (idata_vsize + 0xFFFU) & ~0xFFFU;
+    image.resize(idata_va + idata_aligned, 0);
+    std::memcpy(image.data() + idata_va, idata.data(), idata.size());
+
+    // Refresh headers after resize
+    dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image.data());
+    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    WORD idx = nt->FileHeader.NumberOfSections;
+    std::memset(&sec[idx], 0, sizeof(IMAGE_SECTION_HEADER));
+    std::memcpy(sec[idx].Name, ".idata", 6);
+    sec[idx].Misc.VirtualSize = idata_vsize;
+    sec[idx].VirtualAddress = idata_va;
+    sec[idx].SizeOfRawData = idata_vsize;
+    sec[idx].PointerToRawData = idata_va;
+    sec[idx].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    nt->FileHeader.NumberOfSections = idx + 1;
+    nt->OptionalHeader.SizeOfImage = idata_va + idata_aligned;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = idata_va;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = static_cast<DWORD>(desc_bytes);
+
+    out_dll_count = static_cast<std::uint32_t>(blocks.size());
+    return total_imports;
+}
+
 } // namespace rbx_dump
 
 int main(int argc, char* argv[]) {
@@ -1610,6 +1809,14 @@ int main(int argc, char* argv[]) {
     }
 
     if (write_pe) {
+        if (to_lower(main_mod->name).ends_with(".exe")) {
+            std::uint32_t iat_dlls = 0;
+            std::uint32_t iat_funcs = reconstruct_iat(image, modules, main_mod, sections, iat_dlls);
+            if (iat_funcs > 0) {
+                std::cout << "[+] Reconstructed IAT (.idata): " << iat_funcs
+                          << " imports across " << iat_dlls << " DLL blocks.\n";
+            }
+        }
         fs::path pe_path = out_dir / (main_mod->name + ".dump.exe");
         if (write_reconstructed_pe(pe_path, image)) {
             std::cout << "[+] Reconstructed PE written: " << pe_path.string() << "\n";
