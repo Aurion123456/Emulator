@@ -1,10 +1,11 @@
 // tools/rblx_dumper/decrypt_rbx.cpp
 // C++20 / Windows x64 / MSVC
-// Multi-version native static .text decryptor using Unicorn Engine (no Python dependency).
+// Update-proof native static+live-paged .text decryptor using Unicorn Engine.
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <unicorn/unicorn.h>
 #include <unicorn/x86.h>
 
@@ -19,8 +20,10 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -31,14 +34,10 @@ namespace {
 
 constexpr std::uint32_t kPageSize = 0x1000;
 constexpr std::uint32_t kClusterSize = 0x8000;
-constexpr std::uint64_t kSecretBase = 0x20321100000ULL;
-constexpr std::uint64_t kPageTableBase = 0x2b180000000ULL;
 constexpr std::uint64_t kHeapBase = 0x3000000000ULL;
 constexpr std::uint64_t kStackBase = 0x0000001000000000ULL;
 constexpr std::uint64_t kTebBase = 0x0000002000000000ULL;
 constexpr std::uint64_t kPebBase = 0x0000002000010000ULL;
-constexpr std::uint64_t kLdrBase = 0x0000002000011000ULL;
-constexpr std::uint64_t kNtdllBase = 0x7ff8fe2d0000ULL;
 constexpr std::uint64_t kKuserShared = 0x7ffe0000ULL;
 
 struct SectionEntry {
@@ -60,17 +59,79 @@ struct DecryptConfig {
     std::uint32_t dll_size = 0;
     std::uint32_t data_va = 0;
     std::uint32_t data_end = 0;
-    std::uint32_t tail_va = 0;
+    std::uint32_t byf_va = 0;
+    std::uint32_t byf_end = 0;
     std::uint32_t ret1 = 0;
+    std::uint32_t rep_memset_rva = 0;
 
     std::vector<std::uint32_t> heap_calls;
     std::vector<std::uint32_t> kued_cands;
-    std::vector<std::uint32_t> psc_cands;
 
-    std::uint64_t secret_base = kSecretBase;
+    std::uint64_t secret_base = 0;
     std::uint32_t kued_handler = 0;
-    std::uint32_t page_state_check = 0;
 };
+
+class LivePageCache {
+public:
+    explicit LivePageCache(DWORD pid) {
+        if (pid != 0) {
+            proc_ = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        }
+    }
+    ~LivePageCache() {
+        if (proc_) CloseHandle(proc_);
+    }
+    bool valid() const { return proc_ != nullptr; }
+
+    bool get_page(std::uint64_t page_va, std::vector<std::uint8_t>& out_page) {
+        if (!proc_) return false;
+        {
+            std::shared_lock lock(mtx_);
+            auto it = cache_.find(page_va);
+            if (it != cache_.end()) {
+                if (it->second.empty()) return false;
+                out_page = it->second;
+                return true;
+            }
+        }
+        std::vector<std::uint8_t> buf(kPageSize, 0);
+        SIZE_T n = 0;
+        bool ok = ReadProcessMemory(proc_, reinterpret_cast<LPCVOID>(page_va), buf.data(), kPageSize, &n) && n > 0;
+        {
+            std::unique_lock lock(mtx_);
+            if (ok) {
+                cache_[page_va] = buf;
+                out_page = std::move(buf);
+            } else {
+                cache_[page_va] = {};
+            }
+        }
+        return ok;
+    }
+
+private:
+    HANDLE proc_ = nullptr;
+    std::shared_mutex mtx_;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> cache_;
+};
+
+static DWORD find_roblox_pid() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32 pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD pid = 0;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (_stricmp(pe.szExeFile, "RobloxPlayerBeta.exe") == 0) {
+                pid = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
 
 static std::vector<std::uint8_t> read_file_bytes(const fs::path& p) {
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
@@ -121,9 +182,7 @@ static const SectionEntry* find_sec(const std::vector<SectionEntry>& secs, const
 static double calc_entropy(const std::uint8_t* data, std::size_t len) {
     if (len == 0) return 0.0;
     std::uint32_t counts[256]{};
-    for (std::size_t i = 0; i < len; ++i) {
-        ++counts[data[i]];
-    }
+    for (std::size_t i = 0; i < len; ++i) ++counts[data[i]];
     double ent = 0.0;
     const double n = static_cast<double>(len);
     for (std::uint32_t c : counts) {
@@ -135,29 +194,6 @@ static double calc_entropy(const std::uint8_t* data, std::size_t len) {
     return ent;
 }
 
-static std::vector<std::uint8_t> build_ntdll_mapped_image(const fs::path& ntdll_path) {
-    auto raw = read_file_bytes(ntdll_path);
-    if (raw.empty()) return {};
-    std::uint64_t ib = 0;
-    std::uint32_t isz = 0;
-    std::vector<SectionEntry> secs;
-    const IMAGE_NT_HEADERS64* nt = nullptr;
-    if (!parse_pe64(raw, ib, isz, secs, nt)) return {};
-
-    const std::size_t mapped_sz = (static_cast<std::size_t>(isz) + 0xFFFULL) & ~0xFFFULL;
-    std::vector<std::uint8_t> mapped(mapped_sz, 0);
-    const std::size_t hdr_copy = std::min<std::size_t>(nt->OptionalHeader.SizeOfHeaders, raw.size());
-    std::memcpy(mapped.data(), raw.data(), hdr_copy);
-
-    for (const auto& s : secs) {
-        if (s.ra == 0 || s.rsize == 0) continue;
-        if (s.ra + s.rsize <= raw.size() && s.va + s.rsize <= mapped.size()) {
-            std::memcpy(mapped.data() + s.va, raw.data() + s.ra, s.rsize);
-        }
-    }
-    return mapped;
-}
-
 static std::uint32_t find_heap_alloc_iat_rva(const std::vector<std::uint8_t>& h_bytes, const IMAGE_NT_HEADERS64* nt) {
     const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (imp_dir.VirtualAddress == 0 || imp_dir.Size == 0) return 0;
@@ -165,7 +201,6 @@ static std::uint32_t find_heap_alloc_iat_rva(const std::vector<std::uint8_t>& h_
     for (std::size_t off = imp_dir.VirtualAddress; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= h_bytes.size(); off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
         const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(h_bytes.data() + off);
         if (desc->Name == 0 && desc->FirstThunk == 0) break;
-
         std::uint32_t oft = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
         std::uint32_t ft = desc->FirstThunk;
         if (!oft || !ft) continue;
@@ -177,8 +212,7 @@ static std::uint32_t find_heap_alloc_iat_rva(const std::vector<std::uint8_t>& h_
             if ((thunk & IMAGE_ORDINAL_FLAG64) != 0) continue;
             const std::size_t hint_rva = static_cast<std::size_t>(thunk & 0x7FFFFFFFULL);
             if (hint_rva + 2 + 9 <= h_bytes.size()) {
-                const char* fn_name = reinterpret_cast<const char*>(h_bytes.data() + hint_rva + 2);
-                if (std::strcmp(fn_name, "HeapAlloc") == 0) {
+                if (std::strcmp(reinterpret_cast<const char*>(h_bytes.data() + hint_rva + 2), "HeapAlloc") == 0) {
                     return static_cast<std::uint32_t>(ft + idx * 8);
                 }
             }
@@ -205,32 +239,31 @@ static bool analyze_binaries(const std::vector<std::uint8_t>& client_bytes,
     cfg.text_rva = text_sec->va;
     cfg.text_size = text_sec->vsize;
     cfg.text_end = (text_sec->va + text_sec->vsize + 0xFFFU) & ~0xFFFU;
-
     cfg.data_va = data_sec->va;
     cfg.data_end = (data_sec->va + data_sec->vsize + 0xFFFU) & ~0xFFFU;
 
-    cfg.tail_va = byf_sec->va + byf_sec->vsize;
-    for (std::size_t i = 0; i + 1 < h_secs.size(); ++i) {
-        if (h_secs[i].name == ".byfron") {
-            cfg.tail_va = h_secs[i + 1].va;
-            break;
-        }
-    }
+    cfg.byf_va = byf_sec->va;
+    cfg.byf_end = std::min<std::uint32_t>(static_cast<std::uint32_t>(h_bytes.size()), byf_sec->va + byf_sec->vsize);
 
-    const std::uint32_t byf_va = byf_sec->va;
-    const std::uint32_t byf_end = std::min<std::uint32_t>(
-        static_cast<std::uint32_t>(h_bytes.size()), byf_va + byf_sec->vsize);
-
-    for (std::uint32_t p = byf_va; p < byf_end; ++p) {
+    for (std::uint32_t p = cfg.byf_va; p < cfg.byf_end; ++p) {
         if (h_bytes[p] == 0xC3) {
             cfg.ret1 = p;
             break;
         }
     }
 
+    // Locate non-AVX rep stosb memset fallback: push rdi; mov eax, edx; mov rdi, rcx; mov rcx, r8; rep stosb
+    static const std::uint8_t kRepMemset[] = {0x57, 0x8B, 0xC2, 0x48, 0x8B, 0xF9, 0x49, 0x8B, 0xC8, 0xF3, 0xAA};
+    for (std::uint32_t p = cfg.byf_va; p + sizeof(kRepMemset) <= cfg.byf_end; ++p) {
+        if (std::memcmp(h_bytes.data() + p, kRepMemset, sizeof(kRepMemset)) == 0) {
+            cfg.rep_memset_rva = p;
+            break;
+        }
+    }
+
     const std::uint32_t heap_iat_rva = find_heap_alloc_iat_rva(h_bytes, h_nt);
     if (heap_iat_rva != 0) {
-        for (std::uint32_t pos = byf_va; pos + 6 <= byf_end; ++pos) {
+        for (std::uint32_t pos = cfg.byf_va; pos + 6 <= cfg.byf_end; ++pos) {
             if (h_bytes[pos] == 0xFF && h_bytes[pos + 1] == 0x15) {
                 std::int32_t disp = 0;
                 std::memcpy(&disp, h_bytes.data() + pos + 2, 4);
@@ -241,65 +274,68 @@ static bool analyze_binaries(const std::vector<std::uint8_t>& client_bytes,
         }
     }
 
-    // Scan for large-frame __chkstk + lea rbp, [rsp+80h] prologues
-    static const std::uint8_t kChkPat[] = {0x48, 0x29, 0xC4, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00};
-    for (std::uint32_t pos = byf_va + 10; pos + sizeof(kChkPat) <= byf_end; ++pos) {
-        if (std::memcmp(h_bytes.data() + pos, kChkPat, sizeof(kChkPat)) == 0) {
-            if (h_bytes[pos - 10] == 0xB8 && h_bytes[pos - 5] == 0xE8) {
-                std::uint32_t fn = pos - 10;
-                while (fn > byf_va) {
-                    if (fn >= byf_va + 2 && h_bytes[fn - 2] == 0x41 && h_bytes[fn - 1] >= 0x50 && h_bytes[fn - 1] <= 0x57) {
-                        fn -= 2;
-                    } else if (h_bytes[fn - 1] >= 0x50 && h_bytes[fn - 1] <= 0x57) {
-                        fn -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                cfg.kued_cands.push_back(fn);
-            }
-        }
-    }
-
-    // Scan for test <reg8>, 1; je ... followed by gs:[...]
-    for (std::uint32_t pos = byf_va; pos + 0x60 <= byf_end; ++pos) {
-        bool is_test_je = false;
-        if (h_bytes[pos] == 0xF6 && (h_bytes[pos + 1] & 0xF8) == 0xC0 &&
-            h_bytes[pos + 2] == 0x01 && h_bytes[pos + 3] == 0x0F && h_bytes[pos + 4] == 0x84) {
-            is_test_je = true;
-        }
-        if (is_test_je) {
-            for (std::uint32_t k = 5; k + 3 <= 0x60; ++k) {
-                if (h_bytes[pos + k] == 0x65 && h_bytes[pos + k + 1] == 0x48 && h_bytes[pos + k + 2] == 0x8B) {
-                    // If preceded by REX prefix (0x40..0x4F), start at pos - 1
-                    std::uint32_t psc_addr = (pos > byf_va && (h_bytes[pos - 1] & 0xF0) == 0x40) ? (pos - 1) : pos;
-                    cfg.psc_cands.push_back(psc_addr);
+    // Fallback __chkstk prologues if dump_report.txt didn't supply live KuedHandler
+    for (std::uint32_t pos = cfg.byf_va + 10; pos + 3 <= cfg.byf_end; ++pos) {
+        if (h_bytes[pos] == 0x48 && h_bytes[pos + 1] == 0x29 && h_bytes[pos + 2] == 0xC4 &&
+            h_bytes[pos - 10] == 0xB8 && h_bytes[pos - 5] == 0xE8) {
+            std::uint32_t fn = pos - 10;
+            while (fn > cfg.byf_va) {
+                if (fn >= cfg.byf_va + 2 && h_bytes[fn - 2] == 0x41 && h_bytes[fn - 1] >= 0x50 && h_bytes[fn - 1] <= 0x57) {
+                    fn -= 2;
+                } else if (h_bytes[fn - 1] >= 0x50 && h_bytes[fn - 1] <= 0x57) {
+                    fn -= 1;
+                } else {
                     break;
                 }
             }
+            cfg.kued_cands.push_back(fn);
         }
     }
 
-    return cfg.ret1 != 0 && !cfg.kued_cands.empty() && !cfg.psc_cands.empty();
+    return cfg.ret1 != 0;
 }
 
 struct UcEnvState {
     std::uint64_t heap_ptr = kHeapBase;
-    std::unordered_set<std::uint64_t> mapped_stubs;
+    LivePageCache* live_cache = nullptr;
+    const DecryptConfig* cfg = nullptr;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> mapped_pages;
 };
 
 static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t address, int, std::int64_t, void* ud) {
     auto* st = reinterpret_cast<UcEnvState*>(ud);
     const std::uint64_t page = address & ~0xFFFULL;
-    if (st->mapped_stubs.find(page) == st->mapped_stubs.end()) {
+    if (st->mapped_pages.find(page) == st->mapped_pages.end()) {
         uc_mem_map(uc, page, 0x1000, UC_PROT_ALL);
-        if (type == UC_MEM_FETCH_UNMAPPED) {
-            std::vector<std::uint8_t> rets(0x1000, 0xC3);
-            uc_mem_write(uc, page, rets.data(), rets.size());
+        std::vector<std::uint8_t> live_buf;
+        if (st->live_cache && st->live_cache->get_page(page, live_buf)) {
+            uc_mem_write(uc, page, live_buf.data(), 0x1000);
+            st->mapped_pages.emplace(page, std::move(live_buf));
+        } else {
+            if (type == UC_MEM_FETCH_UNMAPPED) {
+                std::vector<std::uint8_t> rets(0x1000, 0xC3);
+                uc_mem_write(uc, page, rets.data(), 0x1000);
+            }
+            st->mapped_pages.emplace(page, std::vector<std::uint8_t>(0x1000, 0));
         }
-        st->mapped_stubs.insert(page);
     }
     return true;
+}
+
+static bool hook_insn_invalid_cb(uc_engine* uc, void* ud) {
+    auto* st = reinterpret_cast<UcEnvState*>(ud);
+    std::uint64_t rip = 0;
+    uc_reg_read(uc, UC_X86_REG_RIP, &rip);
+    std::uint8_t b[8]{};
+    if (uc_mem_read(uc, rip, b, sizeof(b)) == UC_ERR_OK) {
+        // Redirect AVX2 vinsertf128 (C4 E3 7D 18 ...) inside memset to rep stosb fallback
+        if (b[0] == 0xC4 && b[1] == 0xE3 && b[2] == 0x7D && b[3] == 0x18 && st->cfg->rep_memset_rva != 0) {
+            const std::uint64_t next_ip = st->cfg->dll_base + st->cfg->rep_memset_rva;
+            uc_reg_write(uc, UC_X86_REG_RIP, &next_ip);
+            return true;
+        }
+    }
+    return false;
 }
 
 static void hook_syscall_cb(uc_engine* uc, void*) {
@@ -307,16 +343,11 @@ static void hook_syscall_cb(uc_engine* uc, void*) {
     uc_reg_write(uc, UC_X86_REG_RAX, &zero);
 }
 
-static void hook_psc_cb(uc_engine* uc, std::uint64_t, std::uint32_t, void*) {
-    std::uint64_t one = 1;
-    uc_reg_write(uc, UC_X86_REG_R11, &one);
-}
-
 static void hook_alloc_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void* ud) {
     auto* st = reinterpret_cast<UcEnvState*>(ud);
     std::uint64_t req_sz = 0;
     uc_reg_read(uc, UC_X86_REG_R8, &req_sz);
-    if (req_sz > 0x4000000ULL) { // bogus R8 from non-KuedHandler probe (>64MB)
+    if (req_sz > 0x4000000ULL) {
         uc_emu_stop(uc);
         return;
     }
@@ -332,47 +363,9 @@ static void hook_alloc_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void
     uc_reg_write(uc, UC_X86_REG_RIP, &next_ip);
 }
 
-static void hook_ext_cb(uc_engine* uc, std::uint64_t, std::uint32_t, void*) {
-    std::uint64_t rsp = 0;
-    uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
-    std::uint64_t ret_to = 0;
-    uc_mem_read(uc, rsp, &ret_to, 8);
-    rsp += 8;
-    uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
-    uc_reg_write(uc, UC_X86_REG_RIP, &ret_to);
-    std::uint64_t zero = 0;
-    uc_reg_write(uc, UC_X86_REG_RAX, &zero);
-}
-
-static void write_ldr_entry(uc_engine* uc, std::uint64_t addr, std::uint64_t flink, std::uint64_t blink,
-                            std::uint64_t base, std::uint32_t size, const std::wstring& name) {
-    const std::uint64_t str_addr = addr + 0x80;
-    const std::uint16_t byte_len = static_cast<std::uint16_t>(name.size() * 2);
-    const std::uint16_t max_len = static_cast<std::uint16_t>(byte_len + 2);
-    std::vector<std::uint8_t> name_buf(max_len, 0);
-    std::memcpy(name_buf.data(), name.c_str(), byte_len);
-    uc_mem_write(uc, str_addr, name_buf.data(), name_buf.size());
-
-    std::uint64_t links[2] = {flink, blink};
-    uc_mem_write(uc, addr, links, sizeof(links));
-    uc_mem_write(uc, addr + 0x30, &base, 8);
-    uc_mem_write(uc, addr + 0x40, &size, 4);
-
-#pragma pack(push, 1)
-    struct UniStr {
-        std::uint16_t len;
-        std::uint16_t max_len;
-        std::uint32_t pad;
-        std::uint64_t buf;
-    } us{byte_len, max_len, 0, str_addr};
-#pragma pack(pop)
-    uc_mem_write(uc, addr + 0x58, &us, sizeof(us));
-}
-
 struct UcInstance {
     uc_engine* uc = nullptr;
     UcEnvState state;
-
     ~UcInstance() {
         if (uc) uc_close(uc);
     }
@@ -382,8 +375,10 @@ static bool init_uc_env(UcInstance& inst,
                         const DecryptConfig& cfg,
                         const std::vector<std::uint8_t>& h_bytes,
                         const std::vector<std::uint8_t>& client_bytes,
-                        const std::vector<std::uint8_t>& ntdll_img) {
+                        LivePageCache* live_cache) {
     if (uc_open(UC_ARCH_X86, UC_MODE_64, &inst.uc) != UC_ERR_OK) return false;
+    inst.state.live_cache = live_cache;
+    inst.state.cfg = &cfg;
     uc_engine* uc = inst.uc;
 
     const std::size_t dll_sz = (h_bytes.size() + 0xFFFULL) & ~0xFFFULL;
@@ -395,11 +390,14 @@ static bool init_uc_env(UcInstance& inst,
     uc_mem_write(uc, cfg.exe_base, client_bytes.data(), 0x1000);
     uc_mem_write(uc, cfg.exe_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
 
-    uc_mem_map(uc, cfg.secret_base, exe_map_sz, UC_PROT_ALL);
-    uc_mem_write(uc, cfg.secret_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
+    if (cfg.secret_base != 0) {
+        uc_mem_map(uc, cfg.secret_base, exe_map_sz, UC_PROT_ALL);
+        uc_mem_write(uc, cfg.secret_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
+    }
 
     uc_mem_map(uc, kStackBase, 0x100000, UC_PROT_ALL);
-    uc_mem_map(uc, kTebBase, 0x20000, UC_PROT_ALL);
+    uc_mem_map(uc, kTebBase, 0x10000, UC_PROT_ALL);
+    uc_mem_map(uc, kPebBase, 0x10000, UC_PROT_ALL);
 
     std::uint64_t val = kStackBase + 0x100000;
     uc_mem_write(uc, kTebBase + 0x08, &val, 8);
@@ -411,18 +409,6 @@ static bool init_uc_env(UcInstance& inst,
     uc_mem_write(uc, kTebBase + 0x60, &val, 8);
     val = cfg.exe_base;
     uc_mem_write(uc, kPebBase + 0x10, &val, 8);
-    val = kLdrBase;
-    uc_mem_write(uc, kPebBase + 0x18, &val, 8);
-
-    uc_mem_map(uc, kNtdllBase, ntdll_img.size(), UC_PROT_ALL);
-    uc_mem_write(uc, kNtdllBase, ntdll_img.data(), ntdll_img.size());
-
-    const std::uint64_t e1 = kLdrBase + 0x100, e2 = kLdrBase + 0x200, e3 = kLdrBase + 0x300, head = kLdrBase + 0x10;
-    std::uint64_t head_links[2] = {e1, e3};
-    uc_mem_write(uc, head, head_links, sizeof(head_links));
-    write_ldr_entry(uc, e1, e2, head, cfg.exe_base, cfg.exe_size, L"RobloxPlayerBeta.exe");
-    write_ldr_entry(uc, e2, e3, e1, cfg.dll_base, cfg.dll_size, L"RobloxPlayerBeta.dll");
-    write_ldr_entry(uc, e3, head, e2, kNtdllBase, static_cast<std::uint32_t>(ntdll_img.size()), L"ntdll.dll");
 
     uc_mem_map(uc, kKuserShared, 0x1000, UC_PROT_ALL);
     val = 123456;
@@ -430,21 +416,17 @@ static bool init_uc_env(UcInstance& inst,
     val = kTebBase;
     uc_reg_write(uc, UC_X86_REG_GS_BASE, &val);
 
-    uc_mem_map(uc, kPageTableBase, exe_map_sz, UC_PROT_ALL);
     uc_mem_map(uc, kHeapBase, 0x1000000, UC_PROT_ALL);
 
     uc_hook hh = 0;
     uc_hook_add(uc, &hh, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(hook_unmapped_cb), &inst.state, 1, 0);
+    uc_hook_add(uc, &hh, UC_HOOK_INSN_INVALID, reinterpret_cast<void*>(hook_insn_invalid_cb), &inst.state, 1, 0);
     uc_hook_add(uc, &hh, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), nullptr, 1, 0, UC_X86_INS_SYSCALL);
-    uc_hook_add(uc, &hh, UC_HOOK_CODE, reinterpret_cast<void*>(hook_psc_cb), nullptr,
-                cfg.dll_base + cfg.page_state_check, cfg.dll_base + cfg.page_state_check);
     for (std::uint32_t hc : cfg.heap_calls) {
         uc_hook_add(uc, &hh, UC_HOOK_CODE, reinterpret_cast<void*>(hook_alloc_cb), &inst.state,
                     cfg.dll_base + hc, cfg.dll_base + hc);
     }
-    uc_hook_add(uc, &hh, UC_HOOK_CODE, reinterpret_cast<void*>(hook_ext_cb), nullptr,
-                kNtdllBase, kNtdllBase + ntdll_img.size());
     return true;
 }
 
@@ -471,15 +453,16 @@ static void run_fault_cluster(UcInstance& inst,
     *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 2;
     *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = 8;
 
-    const std::vector<std::uint8_t> zero_page(0x1000, 0);
     const std::vector<std::uint8_t> zero_stack(0x100000, 0);
 
     for (int att = 0; att < attempts; ++att) {
         inst.state.heap_ptr = kHeapBase;
         uc_mem_write(uc, cfg.dll_base + cfg.data_va, h_bytes.data() + cfg.data_va, cfg.data_end - cfg.data_va);
-        uc_mem_write(uc, cfg.dll_base + cfg.tail_va, h_bytes.data() + cfg.tail_va, h_bytes.size() - cfg.tail_va);
-        for (std::uint64_t page : inst.state.mapped_stubs) {
-            uc_mem_write(uc, page, zero_page.data(), 0x1000);
+        for (const auto& kv : inst.state.mapped_pages) {
+            if (cfg.secret_base != 0 && kv.first >= cfg.secret_base && kv.first < cfg.secret_base + cfg.text_end) {
+                continue;
+            }
+            uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
         }
         uc_mem_write(uc, kStackBase, zero_stack.data(), zero_stack.size());
 
@@ -510,18 +493,18 @@ static void run_fault_cluster(UcInstance& inst,
 
         uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, max_insns);
 
-        std::uint8_t out16[16]{};
-        uc_mem_read(uc, cfg.secret_base + rva, out16, 16);
-        if (std::memcmp(out16, client_bytes.data() + rva, 16) != 0) {
-            break;
+        if (cfg.secret_base != 0) {
+            std::uint8_t out16[16]{};
+            uc_mem_read(uc, cfg.secret_base + rva, out16, 16);
+            if (std::memcmp(out16, client_bytes.data() + rva, 16) != 0) break;
         }
     }
 }
 
-static bool auto_resolve_handlers(DecryptConfig& cfg,
-                                  const std::vector<std::uint8_t>& h_bytes,
-                                  const std::vector<std::uint8_t>& client_bytes,
-                                  const std::vector<std::uint8_t>& ntdll_img) {
+static bool auto_resolve_live(DecryptConfig& cfg,
+                              const std::vector<std::uint8_t>& h_bytes,
+                              const std::vector<std::uint8_t>& client_bytes,
+                              LivePageCache* live_cache) {
     std::uint32_t test_rva = 0;
     for (std::uint32_t rva = cfg.text_rva; rva + 0x1000 <= cfg.text_end; rva += kClusterSize) {
         if (calc_entropy(client_bytes.data() + rva, 0x1000) > 7.2) {
@@ -532,36 +515,37 @@ static bool auto_resolve_handlers(DecryptConfig& cfg,
     if (test_rva == 0) return false;
 
     for (std::uint32_t kued : cfg.kued_cands) {
-        for (std::uint32_t psc : cfg.psc_cands) {
-            if (psc <= kued || psc >= kued + 0x100000) continue;
-            cfg.kued_handler = kued;
-            cfg.page_state_check = psc;
-            cfg.secret_base = kSecretBase;
+        cfg.kued_handler = kued;
+        cfg.secret_base = 0;
 
-            UcInstance inst;
-            if (!init_uc_env(inst, cfg, h_bytes, client_bytes, ntdll_img)) continue;
-            run_fault_cluster(inst, cfg, h_bytes, client_bytes, test_rva, 1);
+        UcInstance inst;
+        if (!init_uc_env(inst, cfg, h_bytes, client_bytes, live_cache)) continue;
+        run_fault_cluster(inst, cfg, h_bytes, client_bytes, test_rva, 1);
 
-            std::vector<std::uint8_t> page(0x1000, 0);
-            uc_mem_read(inst.uc, cfg.secret_base + test_rva, page.data(), 0x1000);
-            double e = calc_entropy(page.data(), 0x1000);
-            if (e > 0.5 && e < 6.8) {
-                return true;
+        std::vector<std::uint8_t> cur(0x1000, 0);
+        std::uint64_t best_secret = 0;
+        int best_hits = 0;
+        for (const auto& kv : inst.state.mapped_pages) {
+            if (kv.first <= test_rva) continue;
+            const std::uint64_t cand_secret = kv.first - test_rva;
+            if ((cand_secret & 0xFFFFULL) != 0) continue; // VirtualAlloc base is 64KB-aligned
+            int hits = 0;
+            for (std::uint32_t off = 0; off < kClusterSize; off += 0x1000) {
+                auto it = inst.state.mapped_pages.find(cand_secret + test_rva + off);
+                if (it == inst.state.mapped_pages.end()) continue;
+                uc_mem_read(inst.uc, it->first, cur.data(), 0x1000);
+                if (cur == it->second) continue;
+                const double e = calc_entropy(cur.data(), 0x1000);
+                if (e > 3.5 && e < 6.8) ++hits;
             }
-
-            // Check if KuedHandler wrote decrypted test_rva to a different runtime Secret base in mapped_stubs
-            for (std::uint64_t mp : inst.state.mapped_stubs) {
-                if (mp <= test_rva) continue;
-                uc_mem_read(inst.uc, mp, page.data(), 0x1000);
-                double me = calc_entropy(page.data(), 0x1000);
-                if (me > 3.5 && me < 6.8) {
-                    const std::uint64_t cand_secret = mp - test_rva;
-                    if ((cand_secret & 0xFFFULL) == 0) {
-                        cfg.secret_base = cand_secret;
-                        return true;
-                    }
-                }
+            if (hits > best_hits) {
+                best_hits = hits;
+                best_secret = cand_secret;
             }
+        }
+        if (best_secret != 0 && best_hits >= 1) {
+            cfg.secret_base = best_secret;
+            return true;
         }
     }
     return false;
@@ -635,15 +619,12 @@ static std::uint32_t rebuild_pdata(std::vector<std::uint8_t>& img,
                                    static_cast<std::size_t>(nt->FileHeader.NumberOfSections + 1) * sizeof(IMAGE_SECTION_HEADER);
     if (hdr_needed > nt->OptionalHeader.SizeOfHeaders) return 0;
 
-    // Collect 16-byte aligned function starts after CC/90 padding runs in .text
     std::vector<std::uint32_t> starts;
     starts.push_back(text_rva);
     const std::uint32_t limit = std::min<std::uint32_t>(text_end, static_cast<std::uint32_t>(img.size()));
     for (std::uint32_t p = text_rva + 16; p + 16 <= limit; p += 16) {
         if ((img[p - 1] == 0xCC && img[p - 2] == 0xCC) || (img[p - 1] == 0x90 && img[p - 2] == 0x90)) {
-            if (img[p] != 0xCC && img[p] != 0x90 && img[p] != 0x00) {
-                starts.push_back(p);
-            }
+            if (img[p] != 0xCC && img[p] != 0x90 && img[p] != 0x00) starts.push_back(p);
         }
     }
     if (starts.size() < 2) return 0;
@@ -659,15 +640,12 @@ static std::uint32_t rebuild_pdata(std::vector<std::uint8_t>& img,
     for (std::size_t i = 0; i < starts.size(); ++i) {
         const std::uint32_t begin_rva = starts[i];
         std::uint32_t end_rva = (i + 1 < starts.size()) ? starts[i + 1] : limit;
-        while (end_rva > begin_rva && (img[end_rva - 1] == 0xCC || img[end_rva - 1] == 0x90)) {
-            --end_rva;
-        }
+        while (end_rva > begin_rva && (img[end_rva - 1] == 0xCC || img[end_rva - 1] == 0x90)) --end_rva;
         if (end_rva <= begin_rva) end_rva = begin_rva + 1;
         rt[i].BeginAddress = begin_rva;
         rt[i].EndAddress = end_rva;
         rt[i].UnwindInfoAddress = unwind_rva;
     }
-    // Minimal UNWIND_INFO: Version=1, Flags=0, SizeOfProlog=0, CountOfCodes=0
     img[unwind_rva] = 0x01;
 
     dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
@@ -703,19 +681,18 @@ int main(int argc, char* argv[]) {
 
     auto client_bytes = read_file_bytes(client_path);
     auto h_bytes = read_file_bytes(hyperion_path);
-    auto ntdll_img = build_ntdll_mapped_image(L"C:\\Windows\\System32\\ntdll.dll");
-    if (client_bytes.empty() || h_bytes.empty() || ntdll_img.empty()) {
-        std::cerr << "[!] Failed to load input binaries or ntdll.dll.\n";
+    if (client_bytes.empty() || h_bytes.empty()) {
+        std::cerr << "[!] Failed to load input dump binaries.\n";
         return 1;
     }
 
     DecryptConfig cfg{};
     if (!analyze_binaries(client_bytes, h_bytes, cfg)) {
-        std::cerr << "[!] Failed to analyze PE headers or locate .byfron candidates.\n";
+        std::cerr << "[!] Failed to analyze PE headers.\n";
         return 1;
     }
 
-    // Prepend live KuedHandler RVA from dump_report.txt if present (update-proof)
+    // Load live KuedHandler RVA from dump_report.txt
     fs::path rep_path = client_path.parent_path() / "dump_report.txt";
     if (std::ifstream rep_in(rep_path); rep_in) {
         std::string line;
@@ -728,27 +705,26 @@ int main(int argc, char* argv[]) {
                     std::uint32_t rva = static_cast<std::uint32_t>(
                         std::stoul(line.substr(pos + tag.size(), end_p - (pos + tag.size())), nullptr, 16));
                     cfg.kued_cands.insert(cfg.kued_cands.begin(), rva);
-                    std::cout << "[+] Loaded live VEH RVA from dump_report.txt: 0x" << std::hex << rva << std::dec << "\n";
+                    std::cout << "[+] Loaded live KuedHandler RVA from dump_report.txt: 0x" << std::hex << rva << std::dec << "\n";
                 }
             }
         }
     }
 
+    DWORD live_pid = find_roblox_pid();
+    LivePageCache live_cache(live_pid);
     std::cout << "[*] Client .text=0x" << std::hex << cfg.text_rva << "..0x" << cfg.text_end
-              << " @ 0x" << cfg.exe_base << "\n"
-              << "[*] Hyperion @ 0x" << cfg.dll_base << std::dec
-              << " | HeapAlloc=" << cfg.heap_calls.size()
-              << " | KuedCands=" << cfg.kued_cands.size()
-              << " | PscCands=" << cfg.psc_cands.size() << "\n";
+              << " @ 0x" << cfg.exe_base << " | Hyperion @ 0x" << cfg.dll_base << std::dec
+              << " | LivePID=" << live_pid << " (" << (live_cache.valid() ? "attached" : "offline") << ")\n";
 
-    if (!auto_resolve_handlers(cfg, h_bytes, client_bytes, ntdll_img)) {
-        std::cerr << "[!] Failed to auto-resolve KuedHandler/PageStateCheck on this build.\n";
+    if (!auto_resolve_live(cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr)) {
+        std::cerr << "[!] Failed to auto-resolve KuedHandler/SecretBase.\n";
         return 1;
     }
 
     std::cout << "[+] Auto-resolved: KuedHandler=0x" << std::hex << cfg.kued_handler
-              << ", PageStateCheck=0x" << cfg.page_state_check
               << ", SecretBase=0x" << cfg.secret_base
+              << ", RepMemset=0x" << cfg.rep_memset_rva
               << ", Ret1=0x" << cfg.ret1 << std::dec << std::endl;
 
     std::vector<std::uint8_t> out_bytes = client_bytes;
@@ -763,13 +739,26 @@ int main(int argc, char* argv[]) {
     std::mutex out_mtx;
 
     auto worker = [&](const std::vector<std::pair<std::uint32_t, std::uint32_t>>& work_list, bool merge_better_only) {
+        UcInstance shared_inst;
+        bool shared_ready = false;
         while (true) {
             const std::size_t idx = next_idx.fetch_add(1);
             if (idx >= work_list.size()) break;
 
             const auto [b_start, b_end] = work_list[idx];
-            UcInstance inst;
-            if (!init_uc_env(inst, cfg, h_bytes, client_bytes, ntdll_img)) continue;
+            UcInstance local_inst;
+            UcInstance* inst_ptr = nullptr;
+            if (merge_better_only) {
+                if (!shared_ready) {
+                    shared_ready = init_uc_env(shared_inst, cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr);
+                }
+                if (!shared_ready) continue;
+                inst_ptr = &shared_inst;
+            } else {
+                if (!init_uc_env(local_inst, cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr)) continue;
+                inst_ptr = &local_inst;
+            }
+            UcInstance& inst = *inst_ptr;
 
             for (std::uint32_t rva = b_start; rva < b_end; rva += kClusterSize) {
                 const std::uint32_t r_end = std::min(rva + kClusterSize, cfg.text_end);
@@ -782,7 +771,7 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 if (has_enc) {
-                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, rva, 2);
+                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, rva, merge_better_only ? 3 : 2);
                 }
             }
 
@@ -815,7 +804,6 @@ int main(int argc, char* argv[]) {
         for (auto& th : pool) th.join();
     }
 
-    // Pass 2: isolated single-cluster retry for any remaining pages > 7.2
     std::vector<std::pair<std::uint32_t, std::uint32_t>> missed;
     for (std::uint32_t rva = cfg.text_rva; rva < cfg.text_end; rva += kClusterSize) {
         const std::uint32_t r_end = std::min(rva + kClusterSize, cfg.text_end);
@@ -835,7 +823,6 @@ int main(int argc, char* argv[]) {
         for (auto& th : pool) th.join();
     }
 
-    // Rebase to standard 0x140000000 and resolve real MSVC EntryPoint
     const std::uint32_t relocs = rebase_pe64(out_bytes, 0x140000000ULL);
     if (relocs > 0) {
         std::cout << "[+] Rebased PE to 0x140000000 (" << relocs << " DIR64 relocations).\n";
