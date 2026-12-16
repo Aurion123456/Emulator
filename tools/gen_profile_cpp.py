@@ -661,7 +661,9 @@ def parse_decrypted_exe(exe_path: Path, live_path: Path | None) -> dict:
 
     watermark_entry = pe["ep"]
     restored_entry = resolve_watermark_entry(b, t_va, t_raw, watermark_entry)
-    unwind_count = p_vsize // 12
+    max_unwind_sz = pe["sections"][""][1] if "" in pe["sections"] and pe["sections"][""][1] > 0x10000 else p_vsize
+    unwind_va = pe["sections"][""][0] if "" in pe["sections"] and pe["sections"][""][1] > 0x10000 else p_va
+    unwind_count = min(p_vsize, max_unwind_sz) // 12
     raw_payload = b[t_raw:t_raw + t_raw_sz] + struct.pack("<Q", unwind_count) + b[p_raw:p_raw + unwind_count * 12]
     payload_sha = hashlib.sha256(raw_payload).hexdigest()
 
@@ -705,7 +707,7 @@ def parse_decrypted_exe(exe_path: Path, live_path: Path | None) -> dict:
             ("TEXT_MAP", hx32(t_raw_sz)),
             ("PAYLOAD_TEXT", hx32(t_raw_sz)),
             ("PROFILE_PAD_BYTES", "0x00000200"),
-            ("UNWIND_RVA", hx32(p_va)),
+            ("UNWIND_RVA", hx32(unwind_va)),
             ("UNWIND_COUNT", hx32(unwind_count)),
             ("LUA_RVA", hx32(lua_rva)),
             ("PNG_RVA", hx32(png_rva)),

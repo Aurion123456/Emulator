@@ -45,7 +45,8 @@ def main() -> int:
         pdata = sections[".pdata"]
         text_map = text[3]
         text_vsize = text[1]
-        count = pdata[1] // 12
+        max_unwind_sz = sections[""][1] if "" in sections and sections[""][1] > 0x10000 else pdata[1]
+        count = min(pdata[1], max_unwind_sz) // 12
         pdata_size = count * 12
 
         raw_payload = bytearray()

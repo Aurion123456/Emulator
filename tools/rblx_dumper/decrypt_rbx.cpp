@@ -54,6 +54,9 @@ struct DecryptConfig {
     std::uint32_t text_rva = 0;
     std::uint32_t text_size = 0;
     std::uint32_t text_end = 0;
+    std::uint32_t pdata_rva = 0;
+    std::uint32_t pdata_size = 0;
+    std::uint32_t pdata_end = 0;
 
     std::uint64_t dll_base = 0;
     std::uint32_t dll_size = 0;
@@ -239,6 +242,22 @@ static bool analyze_binaries(const std::vector<std::uint8_t>& client_bytes,
     cfg.text_rva = text_sec->va;
     cfg.text_size = text_sec->vsize;
     cfg.text_end = (text_sec->va + text_sec->vsize + 0xFFFU) & ~0xFFFU;
+
+    const auto* pdata_sec = find_sec(c_secs, ".pdata");
+    if (!pdata_sec) {
+        for (const auto& s : c_secs) {
+            if (s.name.empty() && s.vsize >= 0x10000 && s.va + 0x1000 <= client_bytes.size() &&
+                calc_entropy(client_bytes.data() + s.va, 0x1000) > 7.2) {
+                pdata_sec = &s;
+                break;
+            }
+        }
+    }
+    if (pdata_sec) {
+        cfg.pdata_rva = pdata_sec->va;
+        cfg.pdata_size = pdata_sec->vsize;
+        cfg.pdata_end = (pdata_sec->va + pdata_sec->vsize + 0xFFFU) & ~0xFFFU;
+    }
     cfg.data_va = data_sec->va;
     cfg.data_end = (data_sec->va + data_sec->vsize + 0xFFFU) & ~0xFFFU;
 
@@ -385,14 +404,14 @@ static bool init_uc_env(UcInstance& inst,
     uc_mem_map(uc, cfg.dll_base, dll_sz, UC_PROT_ALL);
     uc_mem_write(uc, cfg.dll_base, h_bytes.data(), h_bytes.size());
 
-    const std::size_t exe_map_sz = (static_cast<std::size_t>(cfg.text_end) + 0xFFFFFULL) & ~0xFFFFFULL;
+    const std::size_t exe_map_sz = (static_cast<std::size_t>(cfg.exe_size) + 0xFFFFFULL) & ~0xFFFFFULL;
+    const std::size_t copy_sz = std::min(client_bytes.size(), exe_map_sz);
     uc_mem_map(uc, cfg.exe_base, exe_map_sz, UC_PROT_ALL);
-    uc_mem_write(uc, cfg.exe_base, client_bytes.data(), 0x1000);
-    uc_mem_write(uc, cfg.exe_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
+    uc_mem_write(uc, cfg.exe_base, client_bytes.data(), copy_sz);
 
     if (cfg.secret_base != 0) {
         uc_mem_map(uc, cfg.secret_base, exe_map_sz, UC_PROT_ALL);
-        uc_mem_write(uc, cfg.secret_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
+        uc_mem_write(uc, cfg.secret_base, client_bytes.data(), copy_sz);
     }
 
     uc_mem_map(uc, kStackBase, 0x100000, UC_PROT_ALL);
@@ -459,7 +478,7 @@ static void run_fault_cluster(UcInstance& inst,
         inst.state.heap_ptr = kHeapBase;
         uc_mem_write(uc, cfg.dll_base + cfg.data_va, h_bytes.data() + cfg.data_va, cfg.data_end - cfg.data_va);
         for (const auto& kv : inst.state.mapped_pages) {
-            if (cfg.secret_base != 0 && kv.first >= cfg.secret_base && kv.first < cfg.secret_base + cfg.text_end) {
+            if (cfg.secret_base != 0 && kv.first >= cfg.secret_base && kv.first < cfg.secret_base + cfg.exe_size) {
                 continue;
             }
             uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
@@ -667,6 +686,132 @@ static std::uint32_t rebuild_pdata(std::vector<std::uint8_t>& img,
     return static_cast<std::uint32_t>(starts.size());
 }
 
+static std::uint32_t apply_real_pdata(std::vector<std::uint8_t>& img,
+                                      std::uint32_t pdata_rva,
+                                      std::uint32_t pdata_size) {
+    if (pdata_rva == 0 || pdata_size < 12 || pdata_rva + pdata_size > img.size()) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (sec[i].VirtualAddress == pdata_rva && sec[i].Name[0] == '\0') {
+            std::memcpy(sec[i].Name, ".pdata\0\0", 8);
+            break;
+        }
+    }
+    const std::uint32_t dir_sz = (pdata_size + 3U) & ~3U;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_rva;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = dir_sz;
+    return pdata_size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+}
+
+struct DelayImportStats {
+    std::uint32_t descriptors = 0;
+    std::uint32_t thunks_total = 0;
+    std::uint32_t thunks_resolved = 0;
+};
+
+static DelayImportStats verify_or_resolve_delay_imports(std::vector<std::uint8_t>& img,
+                                                        const fs::path& app_dir) {
+    DelayImportStats st{};
+    if (img.size() < sizeof(IMAGE_DOS_HEADER)) return st;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size < 32 || dir.VirtualAddress + dir.Size > img.size()) return st;
+
+    struct ImgDelayDescr {
+        std::uint32_t grAttrs;
+        std::uint32_t rvaDLLName;
+        std::uint32_t rvaHmod;
+        std::uint32_t rvaIAT;
+        std::uint32_t rvaINT;
+        std::uint32_t rvaBoundIAT;
+        std::uint32_t rvaUnloadIAT;
+        std::uint32_t dwTimeStamp;
+    };
+
+    const std::uint64_t image_base = nt->OptionalHeader.ImageBase;
+    for (std::uint32_t off = 0; off + sizeof(ImgDelayDescr) <= dir.Size; off += sizeof(ImgDelayDescr)) {
+        ImgDelayDescr d{};
+        std::memcpy(&d, img.data() + dir.VirtualAddress + off, sizeof(d));
+        if (d.rvaDLLName == 0 || d.rvaIAT == 0 || d.rvaINT == 0) break;
+        if (d.rvaDLLName >= img.size() || d.rvaIAT >= img.size() || d.rvaINT >= img.size()) break;
+        ++st.descriptors;
+
+        const char* dll_name = reinterpret_cast<const char*>(img.data() + d.rvaDLLName);
+        HMODULE mod = LoadLibraryExA(dll_name, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        if (!mod && !app_dir.empty()) {
+            fs::path local = app_dir / dll_name;
+            if (fs::exists(local)) {
+                mod = LoadLibraryExA(local.string().c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+            }
+        }
+
+        for (std::uint32_t j = 0; d.rvaINT + (j + 1) * 8 <= img.size() && d.rvaIAT + (j + 1) * 8 <= img.size(); ++j) {
+            std::uint64_t int_v = 0;
+            std::memcpy(&int_v, img.data() + d.rvaINT + j * 8, 8);
+            if (int_v == 0) break;
+            ++st.thunks_total;
+            std::uint64_t iat_v = 0;
+            std::memcpy(&iat_v, img.data() + d.rvaIAT + j * 8, 8);
+            const bool is_stub_ok = (iat_v >= image_base && iat_v < image_base + img.size());
+            if (mod) {
+                FARPROC p = nullptr;
+                if (int_v & (1ULL << 63)) {
+                    p = GetProcAddress(mod, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(int_v & 0xFFFFULL)));
+                } else if ((int_v & 0xFFFFFFFFULL) + 2 < img.size()) {
+                    const char* sym = reinterpret_cast<const char*>(img.data() + (int_v & 0xFFFFFFFFULL) + 2);
+                    p = GetProcAddress(mod, sym);
+                }
+                if (p) {
+                    const std::uint64_t va = reinterpret_cast<std::uint64_t>(p);
+                    std::memcpy(img.data() + d.rvaIAT + j * 8, &va, 8);
+                    ++st.thunks_resolved;
+                    continue;
+                }
+            }
+            if (is_stub_ok) ++st.thunks_resolved;
+        }
+        if (mod) FreeLibrary(mod);
+    }
+    return st;
+}
+
+static std::uint32_t resolve_int3_traps(std::vector<std::uint8_t>& img,
+                                        std::uint32_t text_rva,
+                                        std::uint32_t text_end,
+                                        LivePageCache* live_cache,
+                                        std::uint64_t exe_base,
+                                        std::uint64_t secret_base) {
+    if (!live_cache || !live_cache->valid()) return 0;
+    std::uint32_t fixed = 0;
+    std::vector<std::uint8_t> live_buf;
+    const std::uint32_t limit = std::min<std::uint32_t>(text_end, static_cast<std::uint32_t>(img.size()));
+    for (std::uint32_t p = text_rva; p + 0x1000 <= limit; p += 0x1000) {
+        std::size_t cc_count = 0;
+        for (std::uint32_t i = 0; i < 0x1000; ++i) {
+            if (img[p + i] == 0xCC) ++cc_count;
+        }
+        if (cc_count < 0x800) continue;
+        for (const std::uint64_t base_va : {secret_base, exe_base}) {
+            if (base_va == 0) continue;
+            if (live_cache->get_page(base_va + p, live_buf)) {
+                std::size_t live_cc = 0;
+                for (std::uint8_t b : live_buf) {
+                    if (b == 0xCC) ++live_cc;
+                }
+                if (live_cc < cc_count && calc_entropy(live_buf.data(), 0x1000) <= 7.2) {
+                    std::memcpy(img.data() + p, live_buf.data(), 0x1000);
+                    ++fixed;
+                    break;
+                }
+            }
+        }
+    }
+    return fixed;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -761,29 +906,26 @@ int main(int argc, char* argv[]) {
             UcInstance& inst = *inst_ptr;
 
             if (merge_better_only) {
-                std::uint8_t cur16[16]{};
-                uc_mem_read(inst.uc, cfg.secret_base + b_start, cur16, 16);
-                if (std::memcmp(cur16, client_bytes.data() + b_start, 16) == 0) {
-                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, b_start, 2);
-                }
+                uc_mem_write(inst.uc, cfg.secret_base + b_start, client_bytes.data() + b_start, b_end - b_start);
+                run_fault_cluster(inst, cfg, h_bytes, client_bytes, b_start, 4, 2000000);
             } else {
                 for (std::uint32_t rva = b_start; rva < b_end; rva += kClusterSize) {
-                    const std::uint32_t r_end = std::min(rva + kClusterSize, cfg.text_end);
-                    bool has_enc = false;
+                    const std::uint32_t r_end = std::min(rva + kClusterSize, b_end);
+                    std::uint32_t fault_rva = 0;
                     for (std::uint32_t p = rva; p + 0x1000 <= r_end; p += 0x1000) {
                         if (calc_entropy(client_bytes.data() + p, 0x1000) > 7.2) {
-                            has_enc = true;
+                            fault_rva = p;
                             break;
                         }
                     }
-                    if (has_enc) {
-                        run_fault_cluster(inst, cfg, h_bytes, client_bytes, rva, 2);
+                    if (fault_rva != 0) {
+                        run_fault_cluster(inst, cfg, h_bytes, client_bytes, fault_rva, 2);
                     }
                 }
             }
 
             const std::uint32_t chunk_len = std::min<std::uint32_t>(
-                b_end - b_start, cfg.text_size - (b_start - cfg.text_rva));
+                b_end - b_start, static_cast<std::uint32_t>(client_bytes.size()) - b_start);
             std::vector<std::uint8_t> chunk(chunk_len);
             uc_mem_read(inst.uc, cfg.secret_base + b_start, chunk.data(), chunk_len);
 
@@ -830,15 +972,13 @@ int main(int argc, char* argv[]) {
         std::uint32_t live_recovered = 0;
         std::vector<std::uint8_t> live_buf;
         for (std::uint32_t p = cfg.text_rva; p + 0x1000 <= cfg.text_end; p += 0x1000) {
-            const bool untouched = (std::memcmp(out_bytes.data() + p, client_bytes.data() + p, 0x1000) == 0);
             const double old_ent = calc_entropy(out_bytes.data() + p, 0x1000);
-            if (!untouched && old_ent <= 7.2) continue;
+            if (old_ent <= 7.2) continue;
             for (const std::uint64_t base_va : {cfg.secret_base, cfg.exe_base}) {
                 if (base_va == 0) continue;
                 if (live_cache.get_page(base_va + p, live_buf)) {
-                    const bool live_changed = (std::memcmp(live_buf.data(), client_bytes.data() + p, 0x1000) != 0);
                     const double live_ent = calc_entropy(live_buf.data(), 0x1000);
-                    if ((untouched && live_changed) || (live_ent < old_ent && live_ent <= 7.2)) {
+                    if (live_ent < old_ent && live_ent <= 7.2) {
                         std::memcpy(out_bytes.data() + p, live_buf.data(), 0x1000);
                         ++live_recovered;
                         break;
@@ -851,9 +991,57 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    std::vector<std::uint32_t> missed2;
+    for (std::uint32_t p = cfg.text_rva; p + 0x1000 <= cfg.text_end; p += 0x1000) {
+        if (calc_entropy(out_bytes.data() + p, 0x1000) > 7.2) {
+            missed2.push_back(p);
+        }
+    }
+    if (!missed2.empty() && missed2.size() <= 256) {
+        std::cout << "[*] Pass 4: isolated retry on " << missed2.size() << " remaining pages..." << std::endl;
+        std::atomic<std::size_t> m2_idx{0};
+        auto worker2b = [&]() {
+            while (true) {
+                const std::size_t i = m2_idx.fetch_add(1);
+                if (i >= missed2.size()) break;
+                const std::uint32_t p = missed2[i];
+                UcInstance inst;
+                if (!init_uc_env(inst, cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr)) continue;
+                for (const std::uint32_t probe_off : {0x0u, 0x80u, 0x800u}) {
+                    uc_mem_write(inst.uc, cfg.secret_base + p, client_bytes.data() + p, 0x1000);
+                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, p + probe_off, 4, 4000000);
+                    std::vector<std::uint8_t> page_buf(0x1000);
+                    if (uc_mem_read(inst.uc, cfg.secret_base + p, page_buf.data(), 0x1000) == UC_ERR_OK) {
+                        const double new_ent = calc_entropy(page_buf.data(), 0x1000);
+                        std::lock_guard<std::mutex> lock(out_mtx);
+                        const double old_ent = calc_entropy(out_bytes.data() + p, 0x1000);
+                        if (new_ent < old_ent && new_ent <= 7.2) {
+                            std::memcpy(out_bytes.data() + p, page_buf.data(), 0x1000);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < hw_threads; ++t) pool.emplace_back(worker2b);
+        for (auto& th : pool) th.join();
+    }
+
+    const std::uint32_t int3_fixed = resolve_int3_traps(
+        out_bytes, cfg.text_rva, cfg.text_end, live_cache.valid() ? &live_cache : nullptr, cfg.exe_base, cfg.secret_base);
+    if (int3_fixed > 0) {
+        std::cout << "[+] Resolved INT3-guarded pages: " << int3_fixed << "\n";
+    }
+
     const std::uint32_t relocs = rebase_pe64(out_bytes, 0x140000000ULL);
     if (relocs > 0) {
         std::cout << "[+] Rebased PE to 0x140000000 (" << relocs << " DIR64 relocations).\n";
+    }
+    const auto delay_st = verify_or_resolve_delay_imports(out_bytes, client_path.parent_path());
+    if (delay_st.descriptors > 0) {
+        std::cout << "[+] Delayed Imports: " << delay_st.descriptors << " descriptors ("
+                  << delay_st.thunks_resolved << "/" << delay_st.thunks_total << " thunks resolved/verified).\n";
     }
     const std::uint32_t real_ep = resolve_msvc_entrypoint(out_bytes, cfg.text_rva, cfg.text_end);
     if (real_ep != 0) {
@@ -862,9 +1050,23 @@ int main(int argc, char* argv[]) {
         nt->OptionalHeader.AddressOfEntryPoint = real_ep;
         std::cout << "[+] Resolved MSVC EntryPoint: 0x" << std::hex << real_ep << std::dec << "\n";
     }
-    const std::uint32_t pdata_cnt = rebuild_pdata(out_bytes, cfg.text_rva, cfg.text_end);
-    if (pdata_cnt > 0) {
-        std::cout << "[+] Rebuilt .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+
+    std::uint32_t pdata_enc_after = 0;
+    if (cfg.pdata_rva != 0 && cfg.pdata_end > cfg.pdata_rva) {
+        for (std::uint32_t p = cfg.pdata_rva; p + 0x1000 <= cfg.pdata_end; p += 0x1000) {
+            if (calc_entropy(out_bytes.data() + p, 0x1000) > 7.2) ++pdata_enc_after;
+        }
+        const std::uint32_t pdata_pages = (cfg.pdata_end - cfg.pdata_rva) / 0x1000;
+        std::cout << "[+] Original .pdata decrypted: " << (pdata_pages - pdata_enc_after) << "/" << pdata_pages << " pages.\n";
+    }
+    if (cfg.pdata_rva != 0 && pdata_enc_after == 0) {
+        const std::uint32_t pdata_cnt = apply_real_pdata(out_bytes, cfg.pdata_rva, cfg.pdata_size);
+        std::cout << "[+] Restored original .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+    } else {
+        const std::uint32_t pdata_cnt = rebuild_pdata(out_bytes, cfg.text_rva, cfg.text_end);
+        if (pdata_cnt > 0) {
+            std::cout << "[+] Rebuilt .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+        }
     }
 
     std::ofstream ofs(out_path, std::ios::binary);

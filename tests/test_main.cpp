@@ -245,9 +245,17 @@ void test_services() {
         CHECK(*reinterpret_cast<uint32_t*>(args) == 2);
     }
 
-    // Test Challenge1 (index 12)
+    // Test Challenge1 (lookup dynamically by Service::Challenge1)
     {
-        const auto& r = profile::RULES[12];
+        const profile::Rule* ch_rule = nullptr;
+        for (const auto& cand : profile::RULES) {
+            if (cand.service == profile::Service::Challenge1) {
+                ch_rule = &cand;
+                break;
+            }
+        }
+        CHECK(ch_rule != nullptr);
+        const auto& r = *ch_rule;
         uint8_t args[0x100]{};
         uint32_t len_out = 0;
         stack_buf[0x28 / 8] = services::CHALLENGE_CAP;

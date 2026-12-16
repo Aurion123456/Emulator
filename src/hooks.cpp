@@ -53,6 +53,7 @@ void* alloc_pool_code(const uint8_t* code, size_t len) {
     std::memcpy(slot, code, len);
     if (!VirtualProtect(g_tramp_pool, sizeof(g_tramp_pool), PAGE_EXECUTE_READ, &old)) return nullptr;
     g_tramp_rx = true;
+    if (!util::cfg(slot)) return nullptr;
     FlushInstructionCache(GetCurrentProcess(), slot, len);
     g_tramp_off += aligned;
     return slot;
@@ -194,8 +195,8 @@ uint32_t id_kind(const Sv* key) {
         return 0;
     case 16:
         return sv_eq(key, "browserTrackerId", 16) ? 1 : 0;
-    case 17:
-        return sv_eq(key, "protocolStringBTID", 17) ? 1 : 0;
+    case 18:
+        return sv_eq(key, "protocolStringBTID", 18) ? 1 : 0;
     default:
         return 0;
     }

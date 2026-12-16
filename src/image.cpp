@@ -144,7 +144,7 @@ bool restore(uint8_t* base, const uint8_t* payload_data, size_t payload_len) {
     size_t unwind_len = payload_len - (profile::TEXT_MAP + 8);
 
     return util::wr(base + profile::TEXT_RVA, text, profile::TEXT_VSIZE, PAGE_EXECUTE_READ) &&
-           util::wr_zero(base + profile::TEXT_RVA + profile::TEXT_VSIZE, profile::TEXT_PAD, PAGE_EXECUTE_READ) &&
+           (profile::TEXT_PAD == 0 || util::wr_zero(base + profile::TEXT_RVA + profile::TEXT_VSIZE, profile::TEXT_PAD, PAGE_EXECUTE_READ)) &&
            util::wr(base + profile::UNWIND_RVA, unwind, unwind_len, PAGE_READONLY);
 }
 
