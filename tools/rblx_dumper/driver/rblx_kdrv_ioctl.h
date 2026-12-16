@@ -52,5 +52,6 @@ struct RblxQueueApcReq {
     unsigned long long tid;
     unsigned long long normal_routine;
     unsigned long long normal_context;
+    unsigned long long system_arg1;
 };
 #pragma pack(pop)

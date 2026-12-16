@@ -232,7 +232,11 @@ static NTSTATUS handle_queue_user_apc(const RblxQueueApcReq* req) {
         UserMode,
         reinterpret_cast<PVOID>(req->normal_context));
 
-    BOOLEAN ok = KeInsertQueueApc(apc, nullptr, nullptr, 0);
+    BOOLEAN ok = KeInsertQueueApc(
+        apc,
+        reinterpret_cast<PVOID>(req->system_arg1),
+        nullptr,
+        0);
     if (!ok) {
         ExFreePoolWithTag(apc, 'xlbR');
     }
