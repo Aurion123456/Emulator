@@ -830,13 +830,15 @@ int main(int argc, char* argv[]) {
         std::uint32_t live_recovered = 0;
         std::vector<std::uint8_t> live_buf;
         for (std::uint32_t p = cfg.text_rva; p + 0x1000 <= cfg.text_end; p += 0x1000) {
+            const bool untouched = (std::memcmp(out_bytes.data() + p, client_bytes.data() + p, 0x1000) == 0);
             const double old_ent = calc_entropy(out_bytes.data() + p, 0x1000);
-            if (old_ent <= 7.2) continue;
+            if (!untouched && old_ent <= 7.2) continue;
             for (const std::uint64_t base_va : {cfg.secret_base, cfg.exe_base}) {
                 if (base_va == 0) continue;
                 if (live_cache.get_page(base_va + p, live_buf)) {
+                    const bool live_changed = (std::memcmp(live_buf.data(), client_bytes.data() + p, 0x1000) != 0);
                     const double live_ent = calc_entropy(live_buf.data(), 0x1000);
-                    if (live_ent < old_ent && live_ent <= 7.2) {
+                    if ((untouched && live_changed) || (live_ent < old_ent && live_ent <= 7.2)) {
                         std::memcpy(out_bytes.data() + p, live_buf.data(), 0x1000);
                         ++live_recovered;
                         break;
