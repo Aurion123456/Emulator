@@ -944,16 +944,78 @@ int main(int argc, char** argv) {
         }
     }
 
-    // FireProximityPrompt: function referencing both "triggered" and "action" in 0x3000000..0x4800000
+    auto find_all_funcs_by_exact_str = [&](const char* exact) -> std::vector<std::uint32_t> {
+        std::vector<std::uint32_t> out;
+        const std::size_t nlen = std::strlen(exact) + 1;
+        std::unordered_set<std::uint32_t> str_rvas;
+        for (std::uint32_t pos = rdata_sec->va; pos + nlen <= r_end; ++pos) {
+            if (std::memcmp(data.data() + pos, exact, nlen) == 0 && (pos == rdata_sec->va || data[pos - 1] == 0)) {
+                str_rvas.insert(pos);
+            }
+        }
+        if (str_rvas.empty()) return out;
+        for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
+            if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                std::int32_t disp = 0;
+                std::memcpy(&disp, data.data() + pos + 3, 4);
+                const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
+                if (tgt >= rdata_sec->va && tgt < r_end && str_rvas.count(static_cast<std::uint32_t>(tgt))) {
+                    const std::uint32_t fn = find_enclosing_func(funcs, pos);
+                    if (fn != 0) out.push_back(fn);
+                }
+            }
+        }
+        return out;
+    };
+
+    // FireProximityPrompt: function referencing both exact "triggered" and "action" in 0x3000000..0x4800000
     std::uint32_t fn_fire_prox = 0;
     {
-        auto trig_fns = find_all_funcs_by_substr("triggered");
-        auto act_fns = find_all_funcs_by_substr("action");
+        auto trig_fns = find_all_funcs_by_exact_str("triggered");
+        auto act_fns = find_all_funcs_by_exact_str("action");
         std::unordered_set<std::uint32_t> act_set(act_fns.begin(), act_fns.end());
         for (std::uint32_t fn : trig_fns) {
             if (fn >= 0x3000000 && fn <= 0x4800000 && act_set.count(fn)) {
                 fn_fire_prox = fn;
                 break;
+            }
+        }
+    }
+
+    // Luau_Execute & OpcodeLookupTable: largest function in 0x24C0000..0x2570000 referencing a .rdata int32 jump table
+    std::uint32_t fn_luau_exec = 0, opcode_lookup_tbl = 0;
+    {
+        std::uint32_t best_sz = 0;
+        for (const auto& rf : funcs) {
+            if (rf.BeginAddress >= 0x24C0000 && rf.BeginAddress <= 0x2570000) {
+                const std::uint32_t sz = rf.EndAddress - rf.BeginAddress;
+                if (sz > best_sz) {
+                    best_sz = sz;
+                    fn_luau_exec = rf.BeginAddress;
+                }
+            }
+        }
+        if (fn_luau_exec != 0) {
+            const std::uint32_t fn_end = std::min(fn_luau_exec + best_sz, t_end);
+            for (std::uint32_t pos = fn_luau_exec; pos + 7 <= fn_end; ++pos) {
+                if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, data.data() + pos + 3, 4);
+                    const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
+                    if (tgt >= rdata_sec->va && tgt + 256 * 4 <= r_end) {
+                        bool ok = true;
+                        for (int k = 0; k < 8; ++k) {
+                            std::int32_t rel = 0;
+                            std::memcpy(&rel, data.data() + tgt + k * 4, 4);
+                            const std::int64_t dst = tgt + rel;
+                            if (dst < fn_luau_exec || dst >= fn_end) { ok = false; break; }
+                        }
+                        if (ok) {
+                            opcode_lookup_tbl = static_cast<std::uint32_t>(tgt);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1043,11 +1105,31 @@ int main(int argc, char** argv) {
     auto luau_tables = discover_luau_tables(data, img_base, *text_sec, *rdata_sec);
     std::size_t total_luau_fns = 0;
     std::map<std::string, std::uint32_t> luaopen_funcs;
-    std::uint32_t lua_dummy_node = 0;
+    std::uint32_t lua_dummy_node = 0, lua_nil_obj = 0;
     for (const auto& lt : luau_tables) {
         total_luau_fns += lt.funcs.size();
         if (lt.lib_name == "Bit32") {
             lua_dummy_node = lt.table_rva + static_cast<std::uint32_t>((lt.funcs.size() + 1) * 16);
+            std::unordered_set<std::uint32_t> zero_cands;
+            for (std::uint32_t z = lua_dummy_node + 0x20; z + 16 <= std::min(lua_dummy_node + 0x240, r_end); z += 8) {
+                bool all_zero = true;
+                for (int b = 0; b < 16; ++b) {
+                    if (data[z + b] != 0) { all_zero = false; break; }
+                }
+                if (all_zero) zero_cands.insert(z);
+            }
+            for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
+                if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, data.data() + pos + 3, 4);
+                    const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
+                    if (tgt >= lua_dummy_node + 0x20 && tgt < lua_dummy_node + 0x240 &&
+                        zero_cands.count(static_cast<std::uint32_t>(tgt))) {
+                        lua_nil_obj = static_cast<std::uint32_t>(tgt);
+                        break;
+                    }
+                }
+            }
         }
         for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
             if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
@@ -1080,6 +1162,7 @@ int main(int argc, char** argv) {
         hpp << "    constexpr std::uint64_t ImageBase = 0x" << std::hex << img_base << ";\n";
         hpp << "    constexpr std::uint32_t EntryPoint = 0x" << ep << ";\n";
         if (fn_print) hpp << "    inline const uintptr_t Print = REBASE(0x" << fn_print << ");\n";
+        if (opcode_lookup_tbl) hpp << "    inline const uintptr_t OpcodeLookupTable = REBASE(0x" << opcode_lookup_tbl << ");\n";
         if (raw_scheduler_rva) hpp << "    inline const uintptr_t RawScheduler = REBASE(0x" << raw_scheduler_rva << ");\n";
         if (fn_lua_vm_load) hpp << "    inline const uintptr_t LuaVMLoad = REBASE(0x" << fn_lua_vm_load << ");\n";
         if (fn_task_defer) hpp << "    inline const uintptr_t TaskDefer = REBASE(0x" << fn_task_defer << ");\n";
@@ -1093,10 +1176,12 @@ int main(int argc, char** argv) {
         if (fn_fire_prox) hpp << "    inline const uintptr_t FireProximityPrompt = REBASE(0x" << fn_fire_prox << ");\n";
         hpp << "\n";
 
-        if (luau_global_states_off || luau_enc_state_off || fn_checkstack || fn_pushfstring || lua_dummy_node) {
+        if (luau_global_states_off || luau_enc_state_off || fn_luau_exec || lua_dummy_node || lua_nil_obj || fn_checkstack || fn_pushfstring) {
             hpp << "    namespace Luau {\n";
             if (luau_global_states_off) hpp << "        inline constexpr uintptr_t GlobalStates = 0x" << luau_global_states_off << ";\n";
             if (luau_enc_state_off) hpp << "        inline constexpr uintptr_t EncryptedState = 0x" << luau_enc_state_off << ";\n";
+            if (fn_luau_exec) hpp << "        inline const uintptr_t Luau_Execute = REBASE(0x" << fn_luau_exec << ");\n";
+            if (lua_nil_obj) hpp << "        inline const uintptr_t LuaO_NilObject = REBASE(0x" << lua_nil_obj << ");\n";
             if (lua_dummy_node) hpp << "        inline const uintptr_t LuaH_DummyNode = REBASE(0x" << lua_dummy_node << ");\n";
             if (fn_checkstack) hpp << "        inline const uintptr_t lua_checkstack = REBASE(0x" << fn_checkstack << ");\n";
             if (fn_pushfstring) hpp << "        inline const uintptr_t luaO_pushfstring = REBASE(0x" << fn_pushfstring << ");\n";
