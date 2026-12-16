@@ -887,6 +887,7 @@ int main(int argc, char* argv[]) {
     auto worker = [&](const std::vector<std::pair<std::uint32_t, std::uint32_t>>& work_list, bool merge_better_only) {
         UcInstance shared_inst;
         bool shared_ready = false;
+        std::size_t shared_uses = 0;
         while (true) {
             const std::size_t idx = next_idx.fetch_add(1);
             if (idx >= work_list.size()) break;
@@ -895,10 +896,18 @@ int main(int argc, char* argv[]) {
             UcInstance local_inst;
             UcInstance* inst_ptr = nullptr;
             if (merge_better_only) {
-                if (!shared_ready) {
+                if (!shared_ready || shared_uses >= 16) {
+                    if (shared_inst.uc) {
+                        uc_close(shared_inst.uc);
+                        shared_inst.uc = nullptr;
+                        shared_inst.state.mapped_pages.clear();
+                        shared_inst.state.heap_ptr = kHeapBase;
+                    }
                     shared_ready = init_uc_env(shared_inst, cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr);
+                    shared_uses = 0;
                 }
                 if (!shared_ready) continue;
+                ++shared_uses;
                 inst_ptr = &shared_inst;
             } else {
                 if (!init_uc_env(local_inst, cfg, h_bytes, client_bytes, live_cache.valid() ? &live_cache : nullptr)) continue;
