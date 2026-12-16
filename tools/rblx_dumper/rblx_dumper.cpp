@@ -1692,6 +1692,7 @@ int main(int argc, char* argv[]) {
         rep << "\n";
     }
 
+    rep.close();
     std::cout << "[+] Report written: " << report_path.string() << "\n";
 
     // Extract live VEH handlers from ntdll!LdrpVectorHandlerList (update-proof KuedHandler RVA)
@@ -1714,6 +1715,82 @@ int main(int argc, char* argv[]) {
                 rep_app << "  0x" << std::hex << vh << " (RobloxPlayerBeta.dll+0x" << rva << ")" << std::dec << "\n";
             } else {
                 rep_app << "  0x" << std::hex << vh << std::dec << "\n";
+            }
+        }
+    }
+
+    // Also inspect ntdll!KiUserExceptionDispatcher in target for Hyperion's direct hook
+    HMODULE nt_mod = GetModuleHandleW(L"ntdll.dll");
+    if (nt_mod) {
+        auto kued_va = reinterpret_cast<std::uintptr_t>(GetProcAddress(nt_mod, "KiUserExceptionDispatcher"));
+        std::uint8_t remote_kued[32]{};
+        std::uint8_t local_kued[32]{};
+        if (kued_va && proc.read_bytes(kued_va, remote_kued, sizeof(remote_kued))) {
+            std::memcpy(local_kued, reinterpret_cast<const void*>(kued_va), sizeof(local_kued));
+            if (std::memcmp(remote_kued, local_kued, sizeof(local_kued)) != 0) {
+                auto decode_jmp = [&](std::uintptr_t at, const std::uint8_t* code) -> std::uintptr_t {
+                    if (code[0] == 0xE9) {
+                        std::int32_t rel = 0;
+                        std::memcpy(&rel, code + 1, 4);
+                        return at + 5 + rel;
+                    }
+                    if (code[0] == 0xFF && code[1] == 0x25) {
+                        std::int32_t disp = 0;
+                        std::memcpy(&disp, code + 2, 4);
+                        std::uint64_t ptr = 0;
+                        if (proc.read(at + 6 + disp, ptr)) return static_cast<std::uintptr_t>(ptr);
+                    }
+                    if (code[0] == 0x48 && code[1] == 0xB8 && code[10] == 0xFF && code[11] == 0xE0) {
+                        std::uint64_t imm = 0;
+                        std::memcpy(&imm, code + 2, 8);
+                        return static_cast<std::uintptr_t>(imm);
+                    }
+                    if (code[0] == 0x49 && code[1] == 0xBB && code[10] == 0x41 && code[11] == 0xFF && code[12] == 0xE3) {
+                        std::uint64_t imm = 0;
+                        std::memcpy(&imm, code + 2, 8);
+                        return static_cast<std::uintptr_t>(imm);
+                    }
+                    return 0;
+                };
+
+                std::uintptr_t hook_target = decode_jmp(kued_va, remote_kued);
+                for (int hop = 0; hop < 3 && hook_target; ++hop) {
+                    if (hyp_mod && hook_target >= hyp_mod->base && hook_target < hyp_mod->base + hyp_mod->size) break;
+                    std::uint8_t hop_bytes[32]{};
+                    if (!proc.read_bytes(hook_target, hop_bytes, sizeof(hop_bytes))) break;
+                    std::uintptr_t next = decode_jmp(hook_target, hop_bytes);
+                    if (!next) break;
+                    hook_target = next;
+                }
+
+                std::ofstream rep_app(report_path, std::ios::app);
+                rep_app << "\n=== KiUserExceptionDispatcher Hook ===\n  bytes:";
+                std::cout << "[+] ntdll!KiUserExceptionDispatcher patched in target -> ";
+                if (hook_target && hyp_mod && hook_target >= hyp_mod->base && hook_target < hyp_mod->base + hyp_mod->size) {
+                    // Check if wrapper starts with cld; lea rcx, [rsp+...]; mov rdx, rsp; call rel32
+                    std::uint8_t wrap[32]{};
+                    if (proc.read_bytes(hook_target, wrap, sizeof(wrap))) {
+                        for (int wi = 0; wi < 24; ++wi) {
+                            if (wrap[wi] == 0xE8) {
+                                std::int32_t rel = 0;
+                                std::memcpy(&rel, wrap + wi + 1, 4);
+                                std::uintptr_t inner = hook_target + wi + 5 + rel;
+                                if (inner >= hyp_mod->base && inner < hyp_mod->base + hyp_mod->size) {
+                                    hook_target = inner;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    std::uint32_t rva = static_cast<std::uint32_t>(hook_target - hyp_mod->base);
+                    std::cout << "[+] ntdll!KiUserExceptionDispatcher -> 0x" << std::hex << hook_target
+                              << " (RobloxPlayerBeta.dll+0x" << rva << ")" << std::dec << "\n";
+                    rep_app << " target=0x" << std::hex << hook_target << " (RobloxPlayerBeta.dll+0x" << rva << ")" << std::dec << "\n";
+                } else {
+                    std::cout << "target=0x" << std::hex << hook_target << std::dec << "\n";
+                    for (int i = 0; i < 16; ++i) rep_app << " " << std::hex << std::setw(2) << std::setfill('0') << (int)remote_kued[i];
+                    rep_app << std::dec << "\n";
+                }
             }
         }
     }
