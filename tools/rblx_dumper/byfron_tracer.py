@@ -27,30 +27,36 @@ def parse_pe64(data: bytes):
     return ep, img_base, ts, secs
 
 
-def find_seeds(data: bytes, byf_va: int, byf_end: int, ep: int):
+def find_seeds(data: bytes, img_base: int, secs, byf_va: int, byf_end: int, ep: int):
     seeds = set()
     if byf_va <= ep < byf_end:
         seeds.add(ep)
-    # Common x64 function prologues + call targets inside .byfron
-    # E8 rel32 (call)
+
+    # 1. E8 rel32 call targets inside .byfron
     for pos in range(byf_va, byf_end - 5):
         if data[pos] == 0xE8:
             rel = struct.unpack_from("<i", data, pos + 1)[0]
             tgt = pos + 5 + rel
             if byf_va <= tgt < byf_end:
-                # Check if target looks like a valid prologue or stack setup
-                b0, b1 = data[tgt], data[tgt + 1]
-                if (b0 == 0x48 and b1 in (0x89, 0x83, 0x81)) or b0 in (0x40, 0x53, 0x55, 0x56, 0x57, 0x41):
-                    seeds.add(tgt)
+                seeds.add(tgt)
+
+    # 2. Pointers in .rdata and .fptable pointing into .byfron
+    for nm, va, vsz, ra, _, _ in secs:
+        if nm in (".rdata", ".fptable", ".data"):
+            for off in range(0, max(0, vsz - 8), 8):
+                ptr = struct.unpack_from("<Q", data, ra + off)[0]
+                if img_base + byf_va <= ptr < img_base + byf_end:
+                    seeds.add(ptr - img_base)
+
     return sorted(seeds)
 
 
-def trace_cfg(data: bytearray, byf_va: int, byf_size: int, ep: int):
+def trace_cfg(data: bytearray, img_base: int, secs, byf_va: int, byf_size: int, ep: int):
     byf_end = byf_va + byf_size
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.detail = True
 
-    seeds = find_seeds(data, byf_va, byf_end, ep)
+    seeds = find_seeds(data, img_base, secs, byf_va, byf_end, ep)
     visited = bytearray(byf_size)  # 1 = instruction byte, 2 = block start
     work = collections.deque(seeds)
     seen_starts = set(seeds)
@@ -88,6 +94,15 @@ def trace_cfg(data: bytearray, byf_va: int, byf_size: int, ep: int):
                 if pc + k < byf_end:
                     visited[pc + k - byf_va] = max(visited[pc + k - byf_va], 1)
             insn_count += 1
+
+            # Follow LEA reg, [rip + disp] targets into .byfron (indirect jump/dispatch tables)
+            if ins.mnemonic == "lea" and len(ins.operands) == 2 and ins.operands[1].type == capstone.x86.X86_OP_MEM:
+                mem = ins.operands[1].mem
+                if mem.base == capstone.x86.X86_REG_RIP:
+                    tgt = pc + ins.size + mem.disp
+                    if byf_va <= tgt < byf_end and tgt not in seen_starts:
+                        seen_starts.add(tgt)
+                        work.append(tgt)
 
             # Record anchors on reachable instructions only
             if ins.mnemonic == "syscall":
@@ -143,7 +158,7 @@ def main():
     _, byf_va, byf_vsz, byf_ra, _, _ = byf
     print(f"[*] Tracing .byfron CFG: VA={byf_va:#x}, VSize={byf_vsz:#x}, EP={ep:#x}")
 
-    visited, blocks, insns, syscalls, veh_cmps = trace_cfg(data, byf_va, byf_vsz, ep)
+    visited, blocks, insns, syscalls, veh_cmps = trace_cfg(data, img_base, secs, byf_va, byf_vsz, ep)
     reachable_bytes = sum(1 for b in visited if b != 0)
     junk_bytes = len(visited) - reachable_bytes
 
