@@ -35,7 +35,8 @@ try {
         $csInc = Join-Path $csDir "include"
         $csDll = Join-Path $csDir "lib\capstone.dll"
         $cmd3 = "`"$vcvars`" >nul && " +
-                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$csInc`" /Foout\ deobf_byfron.cpp /link /OUT:out\deobf_byfron.exe"
+                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$csInc`" /Foout\ deobf_byfron.cpp /link /OUT:out\deobf_byfron.exe && " +
+                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$csInc`" /Foout\ offset_dumper.cpp /link /OUT:out\offset_dumper.exe"
         cmd.exe /c $cmd3
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Copy-Item -Force $csDll (Join-Path $PSScriptRoot "out\capstone.dll")
