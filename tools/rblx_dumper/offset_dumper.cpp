@@ -941,7 +941,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                     }
-                    if (cs_call && pf_call && cs_call != pf_call) {
+                    if (cs_call && pf_call && cs_call != pf_call && pf_call >= 0x2560000 && pf_call <= 0x2570000) {
                         fn_ib_push = fn;
                         fn_checkstack = cs_call;
                         fn_pushfstring = pf_call;
@@ -976,7 +976,39 @@ int main(int argc, char** argv) {
         return out;
     };
 
-    // FireProximityPrompt: function referencing both exact "triggered" and "action" in 0x3000000..0x4800000
+    // RobloxThread::GetCapabilities (0x1DEC9E0 pattern: movsxd rax, [rcx]; cmp eax, ...; movabs rax, 0x1000000000000000)
+    std::uint32_t fn_get_caps = 0;
+    for (std::uint32_t pos = 0x1D00000; pos + 16 <= std::min<std::uint32_t>(0x1F00000, t_end); ++pos) {
+        if (data[pos] == 0x48 && data[pos + 1] == 0x63 && data[pos + 2] == 0x01 &&
+            data[pos + 3] == 0x83 && data[pos + 4] == 0xF8) {
+            for (std::uint32_t k = pos + 5; k + 10 <= std::min(pos + 0x40, t_end); ++k) {
+                if (data[k] == 0x48 && data[k + 1] == 0xB8 &&
+                    data[k + 8] == 0x00 && data[k + 9] == 0x10) {
+                    fn_get_caps = pos;
+                    break;
+                }
+            }
+            if (fn_get_caps) break;
+        }
+    }
+
+    // luaD_rawrunprotected & LuaD_throw
+    std::uint32_t fn_rawrunprotected = 0, fn_lua_throw = 0;
+    for (std::uint32_t pos = 0x24C0000; pos + 16 <= std::min<std::uint32_t>(0x24E0000, t_end); ++pos) {
+        if (data[pos] == 0x48 && data[pos + 1] == 0x89 && data[pos + 2] == 0x4C && data[pos + 3] == 0x24 &&
+            data[pos + 4] == 0x08 && data[pos + 5] == 0x48 && data[pos + 6] == 0x83 && data[pos + 7] == 0xEC &&
+            data[pos + 8] == 0x38 && data[pos + 9] == 0x48 && data[pos + 10] == 0x8B && data[pos + 11] == 0xC2 &&
+            data[pos + 12] == 0x49 && data[pos + 13] == 0x8B && data[pos + 14] == 0xD0) {
+            fn_rawrunprotected = pos;
+            for (std::size_t i = 0; i + 1 < funcs.size(); ++i) {
+                if (funcs[i].BeginAddress == fn_rawrunprotected) {
+                    fn_lua_throw = funcs[i + 1].BeginAddress;
+                    break;
+                }
+            }
+            break;
+        }
+    }
     std::uint32_t fn_fire_prox = 0;
     {
         auto trig_fns = find_all_funcs_by_exact_str("triggered");
@@ -1005,33 +1037,28 @@ int main(int argc, char** argv) {
         }
         if (fn_exec_step != 0) {
             const std::uint32_t fn_end = std::min(fn_exec_step + best_sz, t_end);
-            for (std::uint32_t pos = fn_exec_step; pos + 7 <= fn_end; ++pos) {
-                if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+            // OpcodeLookupTable: `mov edx, 0x4d; lea rcx, [rip + disp32]` inside ExecuteSingleStep
+            for (std::uint32_t pos = fn_exec_step; pos + 12 <= fn_end; ++pos) {
+                if (data[pos] == 0xBA && data[pos + 1] == 0x4D && data[pos + 2] == 0x00 && data[pos + 3] == 0x00 && data[pos + 4] == 0x00 &&
+                    data[pos + 5] == 0x48 && data[pos + 6] == 0x8D && data[pos + 7] == 0x0D) {
                     std::int32_t disp = 0;
-                    std::memcpy(&disp, data.data() + pos + 3, 4);
-                    const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
-                    if (tgt >= rdata_sec->va && tgt + 256 * 4 <= r_end) {
-                        bool ok = true;
-                        for (int k = 0; k < 8; ++k) {
-                            std::int32_t rva_dst = 0;
-                            std::memcpy(&rva_dst, data.data() + tgt + k * 4, 4);
-                            if (rva_dst < 0x24F0000 || rva_dst >= 0x2508000) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (ok) {
-                            opcode_lookup_tbl = static_cast<std::uint32_t>(tgt);
-                            break;
-                        }
+                    std::memcpy(&disp, data.data() + pos + 8, 4);
+                    const std::int64_t tgt = static_cast<std::int64_t>(pos) + 12 + disp;
+                    if (tgt >= rdata_sec->va && tgt < r_end) {
+                        opcode_lookup_tbl = static_cast<std::uint32_t>(tgt);
+                        break;
                     }
                 }
             }
-            // Luau_Execute immediately precedes ExecuteSingleStep in .pdata
-            for (std::size_t i = 1; i < funcs.size(); ++i) {
-                if (funcs[i].BeginAddress == fn_exec_step) {
-                    fn_luau_exec = funcs[i - 1].BeginAddress;
-                    break;
+            // Luau_Execute: largest function in [fn_exec_step - 0x1000, fn_exec_step)
+            std::uint32_t max_pre_sz = 0;
+            for (const auto& rf : funcs) {
+                if (rf.BeginAddress + 0x1000 >= fn_exec_step && rf.BeginAddress < fn_exec_step) {
+                    const std::uint32_t sz = rf.EndAddress - rf.BeginAddress;
+                    if (sz > max_pre_sz) {
+                        max_pre_sz = sz;
+                        fn_luau_exec = rf.BeginAddress;
+                    }
                 }
             }
         }
@@ -1232,7 +1259,15 @@ int main(int argc, char** argv) {
         if (fn_get_vm_state) hpp << "    inline const uintptr_t GetScriptVMState = REBASE(0x" << fn_get_vm_state << ");\n";
         if (fn_conn_disc) hpp << "    inline const uintptr_t ConnectionDisconnect = REBASE(0x" << fn_conn_disc << ");\n";
         if (fn_fire_prox) hpp << "    inline const uintptr_t FireProximityPrompt = REBASE(0x" << fn_fire_prox << ");\n";
+        if (fn_lua_throw) hpp << "    inline const uintptr_t LuaD_throw = REBASE(0x" << fn_lua_throw << ");\n";
+        if (fn_rawrunprotected) hpp << "    inline const uintptr_t luaD_rawrunprotected = REBASE(0x" << fn_rawrunprotected << ");\n";
         hpp << "\n";
+
+        if (fn_get_caps) {
+            hpp << "    namespace RobloxThread {\n";
+            hpp << "        inline const uintptr_t GetCapabilities = REBASE(0x" << fn_get_caps << ");\n";
+            hpp << "    } // namespace RobloxThread\n\n";
+        }
 
         if (luau_global_states_off || luau_enc_state_off || fn_luau_exec || fn_exec_step || fn_luac_step || lua_dummy_node || lua_nil_obj || fn_checkstack || fn_pushfstring) {
             hpp << "    namespace Luau {\n";
