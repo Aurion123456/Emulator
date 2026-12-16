@@ -11,6 +11,7 @@
 #pragma comment(lib, "dbghelp.lib")
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -142,6 +143,73 @@ static std::string last_error_str(DWORD err = GetLastError()) {
 static std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+static std::uintptr_t find_ldrp_vector_handler_list() {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return 0;
+    const auto* fn = reinterpret_cast<const std::uint8_t*>(GetProcAddress(nt, "RtlAddVectoredExceptionHandler"));
+    if (!fn) return 0;
+
+    // Follow jmp rel32 inside RtlAddVectoredExceptionHandler (within first 16 bytes)
+    const std::uint8_t* sub = nullptr;
+    for (int i = 0; i < 16; ++i) {
+        if (fn[i] == 0xE9) {
+            std::int32_t rel = 0;
+            std::memcpy(&rel, fn + i + 1, 4);
+            sub = fn + i + 5 + rel;
+            break;
+        }
+    }
+    if (!sub) sub = fn;
+
+    // First lea reg, [rip + disp32] in RtlpAddVectoredHandler points to LdrpVectorHandlerList
+    for (int i = 0; i < 0x80; ++i) {
+        if ((sub[i] == 0x4C || sub[i] == 0x48) && sub[i + 1] == 0x8D && (sub[i + 2] & 0xC7) == 0x05) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, sub + i + 3, 4);
+            return reinterpret_cast<std::uintptr_t>(sub + i + 7 + disp);
+        }
+    }
+    return 0;
+}
+
+static std::vector<std::uintptr_t> read_remote_veh_handlers(HANDLE proc_handle) {
+    std::vector<std::uintptr_t> out;
+    const std::uintptr_t veh_list_base = find_ldrp_vector_handler_list();
+    if (!veh_list_base) return out;
+
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    using FnNtQIP = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    auto nt_qip = reinterpret_cast<FnNtQIP>(GetProcAddress(nt, "NtQueryInformationProcess"));
+    if (!nt_qip) return out;
+
+    std::uint32_t cookie = 0;
+    if (nt_qip(proc_handle, 36 /*ProcessCookie*/, &cookie, sizeof(cookie), nullptr) < 0 || cookie == 0) {
+        return out;
+    }
+
+    auto rpm_u64 = [proc_handle](std::uintptr_t addr, std::uint64_t& val) -> bool {
+        SIZE_T n = 0;
+        return ReadProcessMemory(proc_handle, reinterpret_cast<LPCVOID>(addr), &val, sizeof(val), &n) && n == sizeof(val);
+    };
+
+    const std::uintptr_t list_head = veh_list_base + 8; // skip SRWLOCK
+    std::uint64_t cur = 0;
+    if (!rpm_u64(list_head, cur) || cur == 0) return out;
+
+    const unsigned rot = cookie & 0x3FU;
+    for (int i = 0; i < 64 && cur != list_head && cur != 0; ++i) {
+        std::uint64_t encoded_fn = 0;
+        if (rpm_u64(cur + 0x20, encoded_fn) && encoded_fn != 0) {
+            const std::uint64_t decoded = std::rotr<std::uint64_t>(encoded_fn, static_cast<int>(rot)) ^ cookie;
+            out.push_back(static_cast<std::uintptr_t>(decoded));
+        }
+        std::uint64_t next = 0;
+        if (!rpm_u64(cur, next)) break;
+        cur = next;
+    }
+    return out;
 }
 
 static std::optional<DWORD> find_process_by_name(std::string_view target_name) {
@@ -1625,5 +1693,29 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[+] Report written: " << report_path.string() << "\n";
+
+    // Extract live VEH handlers from ntdll!LdrpVectorHandlerList (update-proof KuedHandler RVA)
+    const ModuleInfo* hyp_mod = nullptr;
+    for (const auto& m : modules) {
+        if (to_lower(m.name) == "robloxplayerbeta.dll") {
+            hyp_mod = &m;
+            break;
+        }
+    }
+    auto vehs = read_remote_veh_handlers(proc.handle());
+    if (!vehs.empty()) {
+        std::ofstream rep_app(report_path, std::ios::app);
+        rep_app << "\n=== Live VEH Handlers (" << vehs.size() << ") ===\n";
+        for (std::uintptr_t vh : vehs) {
+            if (hyp_mod && vh >= hyp_mod->base && vh < hyp_mod->base + hyp_mod->size) {
+                std::uint32_t rva = static_cast<std::uint32_t>(vh - hyp_mod->base);
+                std::cout << "[+] Hyperion VEH (KuedHandler): 0x" << std::hex << vh
+                          << " (RobloxPlayerBeta.dll+0x" << rva << ")" << std::dec << "\n";
+                rep_app << "  0x" << std::hex << vh << " (RobloxPlayerBeta.dll+0x" << rva << ")" << std::dec << "\n";
+            } else {
+                rep_app << "  0x" << std::hex << vh << std::dec << "\n";
+            }
+        }
+    }
     return 0;
 }

@@ -261,13 +261,19 @@ static bool analyze_binaries(const std::vector<std::uint8_t>& client_bytes,
         }
     }
 
-    // Scan for test r11b, 1; je ... followed by gs:[...]
-    static const std::uint8_t kPscPat[] = {0x41, 0xF6, 0xC3, 0x01, 0x0F, 0x84};
+    // Scan for test <reg8>, 1; je ... followed by gs:[...]
     for (std::uint32_t pos = byf_va; pos + 0x60 <= byf_end; ++pos) {
-        if (std::memcmp(h_bytes.data() + pos, kPscPat, sizeof(kPscPat)) == 0) {
-            for (std::uint32_t k = 6; k + 3 <= 0x60; ++k) {
+        bool is_test_je = false;
+        if (h_bytes[pos] == 0xF6 && (h_bytes[pos + 1] & 0xF8) == 0xC0 &&
+            h_bytes[pos + 2] == 0x01 && h_bytes[pos + 3] == 0x0F && h_bytes[pos + 4] == 0x84) {
+            is_test_je = true;
+        }
+        if (is_test_je) {
+            for (std::uint32_t k = 5; k + 3 <= 0x60; ++k) {
                 if (h_bytes[pos + k] == 0x65 && h_bytes[pos + k + 1] == 0x48 && h_bytes[pos + k + 2] == 0x8B) {
-                    cfg.psc_cands.push_back(pos);
+                    // If preceded by REX prefix (0x40..0x4F), start at pos - 1
+                    std::uint32_t psc_addr = (pos > byf_va && (h_bytes[pos - 1] & 0xF0) == 0x40) ? (pos - 1) : pos;
+                    cfg.psc_cands.push_back(psc_addr);
                     break;
                 }
             }
@@ -310,6 +316,10 @@ static void hook_alloc_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void
     auto* st = reinterpret_cast<UcEnvState*>(ud);
     std::uint64_t req_sz = 0;
     uc_reg_read(uc, UC_X86_REG_R8, &req_sz);
+    if (req_sz > 0x4000000ULL) { // bogus R8 from non-KuedHandler probe (>64MB)
+        uc_emu_stop(uc);
+        return;
+    }
     const std::uint64_t alloc_sz = (req_sz + 0xFFFULL) & ~0xFFFULL;
     const std::uint64_t alloc_addr = st->heap_ptr;
     st->heap_ptr += alloc_sz + 0x1000ULL;
@@ -580,6 +590,25 @@ int main(int argc, char* argv[]) {
     if (!analyze_binaries(client_bytes, h_bytes, cfg)) {
         std::cerr << "[!] Failed to analyze PE headers or locate .byfron candidates.\n";
         return 1;
+    }
+
+    // Prepend live KuedHandler RVA from dump_report.txt if present (update-proof)
+    fs::path rep_path = client_path.parent_path() / "dump_report.txt";
+    if (std::ifstream rep_in(rep_path); rep_in) {
+        std::string line;
+        const std::string tag = "(RobloxPlayerBeta.dll+0x";
+        while (std::getline(rep_in, line)) {
+            auto pos = line.find(tag);
+            if (pos != std::string::npos) {
+                auto end_p = line.find(')', pos + tag.size());
+                if (end_p != std::string::npos) {
+                    std::uint32_t rva = static_cast<std::uint32_t>(
+                        std::stoul(line.substr(pos + tag.size(), end_p - (pos + tag.size())), nullptr, 16));
+                    cfg.kued_cands.insert(cfg.kued_cands.begin(), rva);
+                    std::cout << "[+] Loaded live VEH RVA from dump_report.txt: 0x" << std::hex << rva << std::dec << "\n";
+                }
+            }
+        }
     }
 
     std::cout << "[*] Client .text=0x" << std::hex << cfg.text_rva << "..0x" << cfg.text_end
