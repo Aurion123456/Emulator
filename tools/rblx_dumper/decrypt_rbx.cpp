@@ -525,47 +525,49 @@ static bool auto_resolve_live(DecryptConfig& cfg,
                               const std::vector<std::uint8_t>& h_bytes,
                               const std::vector<std::uint8_t>& client_bytes,
                               LivePageCache* live_cache) {
-    std::uint32_t test_rva = 0;
+    std::vector<std::uint32_t> test_rvas;
     for (std::uint32_t rva = cfg.text_rva; rva + 0x1000 <= cfg.text_end; rva += kClusterSize) {
         if (calc_entropy(client_bytes.data() + rva, 0x1000) > 7.2) {
-            test_rva = rva;
-            break;
+            test_rvas.push_back(rva);
+            if (test_rvas.size() >= 5) break;
         }
     }
-    if (test_rva == 0) return false;
+    if (test_rvas.empty()) return false;
 
     for (std::uint32_t kued : cfg.kued_cands) {
         cfg.kued_handler = kued;
         cfg.secret_base = 0;
 
-        UcInstance inst;
-        if (!init_uc_env(inst, cfg, h_bytes, client_bytes, live_cache)) continue;
-        run_fault_cluster(inst, cfg, h_bytes, client_bytes, test_rva, 1);
+        for (std::uint32_t test_rva : test_rvas) {
+            UcInstance inst;
+            if (!init_uc_env(inst, cfg, h_bytes, client_bytes, live_cache)) continue;
+            run_fault_cluster(inst, cfg, h_bytes, client_bytes, test_rva, 2);
 
-        std::vector<std::uint8_t> cur(0x1000, 0);
-        std::uint64_t best_secret = 0;
-        int best_hits = 0;
-        for (const auto& kv : inst.state.mapped_pages) {
-            if (kv.first <= test_rva) continue;
-            const std::uint64_t cand_secret = kv.first - test_rva;
-            if ((cand_secret & 0xFFFFULL) != 0) continue; // VirtualAlloc base is 64KB-aligned
-            int hits = 0;
-            for (std::uint32_t off = 0; off < kClusterSize; off += 0x1000) {
-                auto it = inst.state.mapped_pages.find(cand_secret + test_rva + off);
-                if (it == inst.state.mapped_pages.end()) continue;
-                uc_mem_read(inst.uc, it->first, cur.data(), 0x1000);
-                if (cur == it->second) continue;
-                const double e = calc_entropy(cur.data(), 0x1000);
-                if (e > 3.5 && e < 6.8) ++hits;
+            std::vector<std::uint8_t> cur(0x1000, 0);
+            std::uint64_t best_secret = 0;
+            int best_hits = 0;
+            for (const auto& kv : inst.state.mapped_pages) {
+                if (kv.first <= test_rva) continue;
+                const std::uint64_t cand_secret = kv.first - test_rva;
+                if ((cand_secret & 0xFFFFULL) != 0) continue; // VirtualAlloc base is 64KB-aligned
+                int hits = 0;
+                for (std::uint32_t off = 0; off < kClusterSize; off += 0x1000) {
+                    auto it = inst.state.mapped_pages.find(cand_secret + test_rva + off);
+                    if (it == inst.state.mapped_pages.end()) continue;
+                    uc_mem_read(inst.uc, it->first, cur.data(), 0x1000);
+                    if (cur == it->second) continue;
+                    const double e = calc_entropy(cur.data(), 0x1000);
+                    if (e > 3.5 && e < 6.8) ++hits;
+                }
+                if (hits > best_hits) {
+                    best_hits = hits;
+                    best_secret = cand_secret;
+                }
             }
-            if (hits > best_hits) {
-                best_hits = hits;
-                best_secret = cand_secret;
+            if (best_secret != 0 && best_hits >= 1) {
+                cfg.secret_base = best_secret;
+                return true;
             }
-        }
-        if (best_secret != 0 && best_hits >= 1) {
-            cfg.secret_base = best_secret;
-            return true;
         }
     }
     return false;
@@ -813,6 +815,331 @@ static std::uint32_t resolve_int3_traps(std::vector<std::uint8_t>& img,
     return fixed;
 }
 
+static std::pair<std::uint32_t, std::uint32_t> resolve_lazy_iat(const DecryptConfig& cfg,
+                                                                const std::vector<std::uint8_t>& h_bytes,
+                                                                std::vector<std::uint8_t>& out_bytes,
+                                                                LivePageCache* live_cache) {
+    // Locate the .rdata IAT span (starts near text_end, contains >= 0x7FF000000000 pointers)
+    std::uint32_t iat_start = 0, iat_end = 0;
+    const std::uint32_t scan_hi = std::min<std::uint32_t>(static_cast<std::uint32_t>(out_bytes.size()), cfg.text_end + 0x20000U);
+    for (std::uint32_t rva = cfg.text_end; rva + 8 <= scan_hi; rva += 8) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, out_bytes.data() + rva, 8);
+        if (v >= 0x7FF000000000ULL) {
+            if (iat_start == 0) iat_start = rva;
+            iat_end = rva + 8;
+        } else if (iat_start != 0 && rva - iat_end > 0x2000U) {
+            break;
+        }
+    }
+    if (iat_start == 0 || iat_end <= iat_start) return {0, 0};
+    // Include leading lazy slots just before the first resolved pointer (e.g. 0x0693B000)
+    iat_start = (iat_start >= 0x100U) ? ((iat_start - 0x100U) & ~0xFFFU) : iat_start;
+
+    std::vector<std::uint32_t> lazy_slots;
+    for (std::uint32_t rva = iat_start; rva + 8 <= iat_end; rva += 8) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, out_bytes.data() + rva, 8);
+        if (v != 0 && v < 0x100000ULL) {
+            lazy_slots.push_back(rva);
+        }
+    }
+    if (lazy_slots.empty()) return {0, 0};
+
+    // Map slot_rva -> call/jmp [slot_rva] site in decrypted .text
+    std::unordered_map<std::uint32_t, std::uint32_t> call_sites;
+    const std::uint32_t t_limit = std::min<std::uint32_t>(cfg.text_end, static_cast<std::uint32_t>(out_bytes.size()));
+    for (std::uint32_t p = cfg.text_rva; p + 6 <= t_limit; ++p) {
+        if (out_bytes[p] == 0xFF && (out_bytes[p + 1] == 0x15 || out_bytes[p + 1] == 0x25)) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, out_bytes.data() + p + 2, 4);
+            const std::int64_t target = static_cast<std::int64_t>(p) + 6 + disp;
+            if (target >= iat_start && target < iat_end) {
+                const std::uint32_t srva = static_cast<std::uint32_t>(target);
+                if (call_sites.find(srva) == call_sites.end()) call_sites[srva] = p;
+            }
+        }
+    }
+
+    UcInstance inst;
+    if (!init_uc_env(inst, cfg, h_bytes, out_bytes, live_cache)) {
+        return {0, static_cast<std::uint32_t>(lazy_slots.size())};
+    }
+    uc_engine* uc = inst.uc;
+    const std::uint64_t ravasp = kStackBase + 0x80000;
+    const std::uint64_t ret_addr = cfg.dll_base + cfg.ret1;
+
+    std::vector<std::uint8_t> a2(0x4D0, 0);
+    *reinterpret_cast<std::uint32_t*>(a2.data() + 0x30) = 0x10001F;
+    *reinterpret_cast<std::uint16_t*>(a2.data() + 0x38) = 0x33;
+    *reinterpret_cast<std::uint16_t*>(a2.data() + 0x42) = 0x2B;
+    *reinterpret_cast<std::uint32_t*>(a2.data() + 0x44) = 0x10202;
+    *reinterpret_cast<std::uint64_t*>(a2.data() + 0x98) = kStackBase + 0x90000;
+
+    std::vector<std::uint8_t> a1(0x98, 0);
+    *reinterpret_cast<std::uint32_t*>(a1.data() + 0x00) = 0xC0000005;
+    *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 2;
+    *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = 8;
+
+    const std::vector<std::uint8_t> zero_stack(0x100000, 0);
+    std::uint32_t resolved = 0;
+
+    for (std::uint32_t slot_rva : lazy_slots) {
+        std::uint64_t token = 0;
+        std::memcpy(&token, out_bytes.data() + slot_rva, 8);
+        auto cs_it = call_sites.find(slot_rva);
+        const std::uint64_t ret_site = (cs_it != call_sites.end()) ? (cfg.exe_base + cs_it->second + 6) : (cfg.exe_base + cfg.text_rva);
+
+        inst.state.heap_ptr = kHeapBase;
+        uc_mem_write(uc, cfg.dll_base + cfg.data_va, h_bytes.data() + cfg.data_va, cfg.data_end - cfg.data_va);
+        uc_mem_write(uc, kStackBase, zero_stack.data(), zero_stack.size());
+
+        std::uint64_t eflags = 0x202;
+        uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
+        *reinterpret_cast<std::uint64_t*>(a2.data() + 0xF8) = token;
+        uc_mem_write(uc, ravasp, a2.data(), a2.size());
+
+        const std::uint32_t stk_hdr[4] = {0xFFFFFB30U, 0x4D0U, 0xFFFFFB30U, 0x4D0U};
+        uc_mem_write(uc, ravasp + 0x4D0, stk_hdr, sizeof(stk_hdr));
+
+        *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = token;
+        *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = token;
+        uc_mem_write(uc, ravasp + 0x4F0, a1.data(), a1.size());
+
+        const std::uint64_t frame[5] = {token, 0x33, 0x10202, kStackBase + 0x90000, 0x2B};
+        uc_mem_write(uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
+        uc_mem_write(uc, kStackBase + 0x90000, &ret_site, 8);
+        uc_mem_write(uc, ravasp - 8, &ret_addr, 8);
+
+        std::uint64_t rsp = ravasp - 8;
+        std::uint64_t rcx = ravasp + 0x4F0;
+        std::uint64_t rdx = ravasp;
+        uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
+        uc_reg_write(uc, UC_X86_REG_RCX, &rcx);
+        uc_reg_write(uc, UC_X86_REG_RDX, &rdx);
+
+        uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, 1000000);
+
+        std::uint64_t new_slot = 0, new_rip = 0;
+        uc_mem_read(uc, cfg.exe_base + slot_rva, &new_slot, 8);
+        uc_mem_read(uc, ravasp + 0xF8, &new_rip, 8);
+        const std::uint64_t api_va = (new_slot >= 0x7FF000000000ULL) ? new_slot : new_rip;
+        if (api_va >= 0x7FF000000000ULL) {
+            std::memcpy(out_bytes.data() + slot_rva, &api_va, 8);
+            ++resolved;
+        }
+    }
+    return {resolved, static_cast<std::uint32_t>(lazy_slots.size())};
+}
+
+static std::uint32_t pe_rva_to_raw_const(const IMAGE_NT_HEADERS64* nt, std::uint32_t rva, std::size_t file_sz) {
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const std::uint32_t va = sec[i].VirtualAddress;
+        const std::uint32_t span = std::max(sec[i].Misc.VirtualSize, sec[i].SizeOfRawData);
+        if (rva >= va && rva < va + span) {
+            const std::uint32_t raw = sec[i].PointerToRawData + (rva - va);
+            return (raw < file_sz) ? raw : 0;
+        }
+    }
+    return 0;
+}
+
+static std::uint32_t rebuild_idata_after_lazy(std::vector<std::uint8_t>& img,
+                                            DWORD live_pid,
+                                            std::uint32_t text_end,
+                                            std::uint32_t& out_dll_blocks) {
+    out_dll_blocks = 0;
+    if (live_pid == 0 || img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+
+    std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> export_map;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, live_pid);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            std::wstring wname(me.szModule);
+            std::string mname(wname.begin(), wname.end());
+            std::string low = mname;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low == "robloxplayerbeta.exe" || low == "robloxplayerbeta.dll") continue;
+
+            std::ifstream ifs(me.szExePath, std::ios::binary | std::ios::ate);
+            if (!ifs) continue;
+            const auto fsz = static_cast<std::size_t>(ifs.tellg());
+            if (fsz < sizeof(IMAGE_DOS_HEADER)) continue;
+            ifs.seekg(0);
+            std::vector<std::uint8_t> dll(fsz);
+            ifs.read(reinterpret_cast<char*>(dll.data()), static_cast<std::streamsize>(fsz));
+
+            const auto* d_dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(dll.data());
+            if (d_dos->e_magic != IMAGE_DOS_SIGNATURE || d_dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > fsz) continue;
+            const auto* d_nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(dll.data() + d_dos->e_lfanew);
+            if (d_nt->Signature != IMAGE_NT_SIGNATURE || d_nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) continue;
+
+            const auto& exp_dd = d_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            if (exp_dd.VirtualAddress == 0 || exp_dd.Size == 0) continue;
+            const std::uint32_t exp_raw = pe_rva_to_raw_const(d_nt, exp_dd.VirtualAddress, fsz);
+            if (exp_raw == 0 || exp_raw + sizeof(IMAGE_EXPORT_DIRECTORY) > fsz) continue;
+
+            const auto* exp_dir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(dll.data() + exp_raw);
+            const std::uint32_t funcs_raw = pe_rva_to_raw_const(d_nt, exp_dir->AddressOfFunctions, fsz);
+            const std::uint32_t names_raw = pe_rva_to_raw_const(d_nt, exp_dir->AddressOfNames, fsz);
+            const std::uint32_t ords_raw = pe_rva_to_raw_const(d_nt, exp_dir->AddressOfNameOrdinals, fsz);
+            if (funcs_raw == 0) continue;
+
+            const std::uint64_t mod_base = reinterpret_cast<std::uint64_t>(me.modBaseAddr);
+            if (names_raw != 0 && ords_raw != 0) {
+                for (DWORD i = 0; i < exp_dir->NumberOfNames; ++i) {
+                    if (names_raw + (i + 1) * 4 > fsz || ords_raw + (i + 1) * 2 > fsz) break;
+                    std::uint32_t nrva = 0;
+                    std::uint16_t ord = 0;
+                    std::memcpy(&nrva, dll.data() + names_raw + i * 4, 4);
+                    std::memcpy(&ord, dll.data() + ords_raw + i * 2, 2);
+                    if (ord >= exp_dir->NumberOfFunctions || funcs_raw + (ord + 1) * 4 > fsz) continue;
+                    std::uint32_t frva = 0;
+                    std::memcpy(&frva, dll.data() + funcs_raw + ord * 4, 4);
+                    if (frva == 0 || (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size)) continue;
+                    const std::uint32_t nraw = pe_rva_to_raw_const(d_nt, nrva, fsz);
+                    if (nraw == 0) continue;
+                    const char* s = reinterpret_cast<const char*>(dll.data() + nraw);
+                    std::size_t max_len = std::min<std::size_t>(256, fsz - nraw);
+                    std::string fn(s, strnlen(s, max_len));
+                    if (fn.empty()) continue;
+                    const std::uint64_t va = mod_base + frva;
+                    auto it = export_map.find(va);
+                    if (it == export_map.end() || (fn[0] != '_' && it->second.second[0] == '_')) {
+                        export_map[va] = {mname, std::move(fn)};
+                    }
+                }
+            }
+            for (DWORD oi = 0; oi < exp_dir->NumberOfFunctions; ++oi) {
+                if (funcs_raw + (oi + 1) * 4 > fsz) break;
+                std::uint32_t frva = 0;
+                std::memcpy(&frva, dll.data() + funcs_raw + oi * 4, 4);
+                if (frva == 0 || (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size)) continue;
+                const std::uint64_t va = mod_base + frva;
+                if (export_map.find(va) == export_map.end()) {
+                    export_map[va] = {mname, "ord_" + std::to_string(exp_dir->Base + oi)};
+                }
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    if (export_map.empty()) return 0;
+
+    std::uint32_t iat_start = 0, iat_end = 0;
+    const std::uint32_t scan_hi = std::min<std::uint32_t>(static_cast<std::uint32_t>(img.size()), text_end + 0x20000U);
+    for (std::uint32_t rva = text_end; rva + 8 <= scan_hi; rva += 8) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, img.data() + rva, 8);
+        if (export_map.find(v) != export_map.end()) {
+            if (iat_start == 0) iat_start = rva;
+            iat_end = rva + 8;
+        } else if (iat_start != 0 && rva - iat_end > 0x2000U) {
+            break;
+        }
+    }
+    if (iat_start == 0 || iat_end <= iat_start) return 0;
+
+    struct Block {
+        std::uint32_t first_thunk = 0;
+        std::string dll;
+        std::vector<std::string> funcs;
+    };
+    std::vector<Block> blocks;
+    Block cur{};
+    for (std::uint32_t rva = iat_start; rva + 8 <= iat_end; rva += 8) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, img.data() + rva, 8);
+        auto it = export_map.find(v);
+        if (it != export_map.end()) {
+            if (cur.funcs.empty()) {
+                cur.first_thunk = rva;
+                cur.dll = it->second.first;
+                cur.funcs.push_back(it->second.second);
+            } else if (cur.dll == it->second.first) {
+                cur.funcs.push_back(it->second.second);
+            } else {
+                blocks.push_back(std::move(cur));
+                cur = Block{rva, it->second.first, {it->second.second}};
+            }
+        } else if (!cur.funcs.empty()) {
+            blocks.push_back(std::move(cur));
+            cur = Block{};
+        }
+    }
+    if (!cur.funcs.empty()) blocks.push_back(std::move(cur));
+    if (blocks.empty()) return 0;
+
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    WORD idata_idx = nt->FileHeader.NumberOfSections;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (std::memcmp(sec[i].Name, ".idata", 6) == 0) {
+            idata_idx = i;
+            break;
+        }
+    }
+    if (idata_idx != nt->FileHeader.NumberOfSections - 1) {
+        return 0;
+    }
+
+    const std::uint32_t idata_va = sec[idata_idx].VirtualAddress;
+    std::vector<std::uint8_t> idata((blocks.size() + 1) * sizeof(IMAGE_IMPORT_DESCRIPTOR), 0);
+    std::uint32_t total = 0;
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+        const auto& b = blocks[bi];
+        total += static_cast<std::uint32_t>(b.funcs.size());
+        const std::uint32_t dll_rva = idata_va + static_cast<std::uint32_t>(idata.size());
+        idata.insert(idata.end(), b.dll.begin(), b.dll.end());
+        idata.push_back(0);
+        while ((idata.size() & 7) != 0) idata.push_back(0);
+
+        const std::uint32_t ilt_off = static_cast<std::uint32_t>(idata.size());
+        const std::uint32_t ilt_rva = idata_va + ilt_off;
+        idata.resize(idata.size() + (b.funcs.size() + 1) * 8, 0);
+
+        for (std::size_t fi = 0; fi < b.funcs.size(); ++fi) {
+            if ((idata.size() & 1) != 0) idata.push_back(0);
+            const std::uint32_t ibn_rva = idata_va + static_cast<std::uint32_t>(idata.size());
+            idata.push_back(0);
+            idata.push_back(0);
+            idata.insert(idata.end(), b.funcs[fi].begin(), b.funcs[fi].end());
+            idata.push_back(0);
+            const std::uint64_t thunk_val = ibn_rva;
+            std::memcpy(idata.data() + ilt_off + fi * 8, &thunk_val, 8);
+        }
+        IMAGE_IMPORT_DESCRIPTOR desc{};
+        desc.OriginalFirstThunk = ilt_rva;
+        desc.Name = dll_rva;
+        desc.FirstThunk = b.first_thunk;
+        std::memcpy(idata.data() + bi * sizeof(IMAGE_IMPORT_DESCRIPTOR), &desc, sizeof(desc));
+    }
+
+    const std::uint32_t raw_sz = static_cast<std::uint32_t>(idata.size());
+    const std::uint32_t aligned_sz = (raw_sz + 0xFFFU) & ~0xFFFU;
+    img.resize(idata_va + aligned_sz, 0);
+    std::memcpy(img.data() + idata_va, idata.data(), raw_sz);
+
+    dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    sec = IMAGE_FIRST_SECTION(nt);
+    sec[idata_idx].Misc.VirtualSize = raw_sz;
+    sec[idata_idx].SizeOfRawData = raw_sz;
+    sec[idata_idx].PointerToRawData = idata_va;
+    nt->OptionalHeader.SizeOfImage = idata_va + aligned_sz;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = idata_va;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size =
+        static_cast<DWORD>((blocks.size() + 1) * sizeof(IMAGE_IMPORT_DESCRIPTOR));
+
+    out_dll_blocks = static_cast<std::uint32_t>(blocks.size());
+    return total;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -1041,6 +1368,17 @@ int main(int argc, char* argv[]) {
         std::cout << "[+] Resolved INT3-guarded pages: " << int3_fixed << "\n";
     }
 
+    const auto lazy_iat = resolve_lazy_iat(
+        cfg, h_bytes, out_bytes, live_cache.valid() ? &live_cache : nullptr);
+    if (lazy_iat.second > 0) {
+        std::cout << "[+] Lazy IAT slots resolved: " << lazy_iat.first << "/" << lazy_iat.second << "\n";
+    }
+    std::uint32_t idata_blocks = 0;
+    const std::uint32_t idata_imports = rebuild_idata_after_lazy(out_bytes, live_pid, cfg.text_end, idata_blocks);
+    if (idata_imports > 0) {
+        std::cout << "[+] Rebuilt .idata (IMPORT): " << idata_imports << " imports across "
+                  << idata_blocks << " DLL blocks.\n";
+    }
     const std::uint32_t relocs = rebase_pe64(out_bytes, 0x140000000ULL);
     if (relocs > 0) {
         std::cout << "[+] Rebased PE to 0x140000000 (" << relocs << " DIR64 relocations).\n";

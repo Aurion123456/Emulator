@@ -1567,14 +1567,19 @@ static std::uint32_t reconstruct_iat(std::vector<std::uint8_t>& image,
                 }
             } else {
                 if (!cur.func_names.empty()) {
-                    if (cur.func_names.size() >= 2 || val == 0) {
+                    if (cur.func_names.size() >= 2 || val == 0 ||
+                        (!blocks.empty() && cur.first_thunk_rva - (blocks.back().first_thunk_rva +
+                         static_cast<std::uint32_t>(blocks.back().func_names.size()) * 8) <= 0x200)) {
                         blocks.push_back(std::move(cur));
                     }
                     cur = IatThunkBlock{};
                 }
             }
         }
-        if (!cur.func_names.empty() && cur.func_names.size() >= 2) {
+        if (!cur.func_names.empty() &&
+            (cur.func_names.size() >= 2 ||
+             (!blocks.empty() && cur.first_thunk_rva - (blocks.back().first_thunk_rva +
+              static_cast<std::uint32_t>(blocks.back().func_names.size()) * 8) <= 0x200))) {
             blocks.push_back(std::move(cur));
         }
     }
