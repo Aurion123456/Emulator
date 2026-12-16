@@ -67,6 +67,7 @@ struct DecryptConfig {
     std::vector<std::uint32_t> kued_cands;
     std::vector<std::uint32_t> psc_cands;
 
+    std::uint64_t secret_base = kSecretBase;
     std::uint32_t kued_handler = 0;
     std::uint32_t page_state_check = 0;
 };
@@ -384,8 +385,8 @@ static bool init_uc_env(UcInstance& inst,
     uc_mem_write(uc, cfg.exe_base, client_bytes.data(), 0x1000);
     uc_mem_write(uc, cfg.exe_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
 
-    uc_mem_map(uc, kSecretBase, exe_map_sz, UC_PROT_ALL);
-    uc_mem_write(uc, kSecretBase + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
+    uc_mem_map(uc, cfg.secret_base, exe_map_sz, UC_PROT_ALL);
+    uc_mem_write(uc, cfg.secret_base + cfg.text_rva, client_bytes.data() + cfg.text_rva, cfg.text_size);
 
     uc_mem_map(uc, kStackBase, 0x100000, UC_PROT_ALL);
     uc_mem_map(uc, kTebBase, 0x20000, UC_PROT_ALL);
@@ -499,7 +500,7 @@ static void run_fault_cluster(UcInstance& inst,
         uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, 1000000);
 
         std::uint8_t out16[16]{};
-        uc_mem_read(uc, kSecretBase + rva, out16, 16);
+        uc_mem_read(uc, cfg.secret_base + rva, out16, 16);
         if (std::memcmp(out16, client_bytes.data() + rva, 16) != 0) {
             break;
         }
@@ -521,18 +522,34 @@ static bool auto_resolve_handlers(DecryptConfig& cfg,
 
     for (std::uint32_t kued : cfg.kued_cands) {
         for (std::uint32_t psc : cfg.psc_cands) {
-            if (psc <= kued || psc >= kued + 0x50000) continue;
+            if (psc <= kued || psc >= kued + 0x100000) continue;
             cfg.kued_handler = kued;
             cfg.page_state_check = psc;
+            cfg.secret_base = kSecretBase;
 
             UcInstance inst;
             if (!init_uc_env(inst, cfg, h_bytes, client_bytes, ntdll_img)) continue;
             run_fault_cluster(inst, cfg, h_bytes, client_bytes, test_rva, 1);
 
             std::vector<std::uint8_t> page(0x1000, 0);
-            uc_mem_read(inst.uc, kSecretBase + test_rva, page.data(), 0x1000);
-            if (calc_entropy(page.data(), 0x1000) < 6.8) {
+            uc_mem_read(inst.uc, cfg.secret_base + test_rva, page.data(), 0x1000);
+            double e = calc_entropy(page.data(), 0x1000);
+            if (e > 0.5 && e < 6.8) {
                 return true;
+            }
+
+            // Check if KuedHandler wrote decrypted test_rva to a different runtime Secret base in mapped_stubs
+            for (std::uint64_t mp : inst.state.mapped_stubs) {
+                if (mp <= test_rva) continue;
+                uc_mem_read(inst.uc, mp, page.data(), 0x1000);
+                double me = calc_entropy(page.data(), 0x1000);
+                if (me > 3.5 && me < 6.8) {
+                    const std::uint64_t cand_secret = mp - test_rva;
+                    if ((cand_secret & 0xFFFULL) == 0) {
+                        cfg.secret_base = cand_secret;
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -579,6 +596,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[+] Auto-resolved: KuedHandler=0x" << std::hex << cfg.kued_handler
               << ", PageStateCheck=0x" << cfg.page_state_check
+              << ", SecretBase=0x" << cfg.secret_base
               << ", Ret1=0x" << cfg.ret1 << std::dec << std::endl;
 
     std::vector<std::uint8_t> out_bytes = client_bytes;
@@ -619,7 +637,7 @@ int main(int argc, char* argv[]) {
             const std::uint32_t chunk_len = std::min<std::uint32_t>(
                 b_end - b_start, cfg.text_size - (b_start - cfg.text_rva));
             std::vector<std::uint8_t> chunk(chunk_len);
-            uc_mem_read(inst.uc, kSecretBase + b_start, chunk.data(), chunk_len);
+            uc_mem_read(inst.uc, cfg.secret_base + b_start, chunk.data(), chunk_len);
 
             std::lock_guard<std::mutex> lock(out_mtx);
             for (std::uint32_t off = 0; off + 0x1000 <= chunk_len; off += 0x1000) {
