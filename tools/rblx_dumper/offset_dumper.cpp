@@ -796,6 +796,64 @@ int main(int argc, char** argv) {
     const std::uint32_t fn_get_vm_state = find_func_by_substr("serializationCounterOver10KBVer5");
     const std::uint32_t fn_conn_disc = find_func_by_substr("Function Connection.Disconnect is not safe to ca");
     const std::uint32_t fn_task_defer = find_func_by_substr("too small.");
+    const std::uint32_t fn_ib_push = find_func_by_substr("ork_StreamingSolver");
+
+    // Resolve RawScheduler from "AppInitializer" function's .data pointer
+    std::uint32_t raw_scheduler_rva = 0;
+    {
+        const std::uint32_t fn_app_init = find_func_by_substr("AppInitializer");
+        if (fn_app_init != 0) {
+            for (std::uint32_t pos = fn_app_init; pos + 7 <= std::min(fn_app_init + 0x200, t_end); ++pos) {
+                if ((data[pos] == 0x48 || data[pos] == 0x4C) &&
+                    (data[pos + 1] == 0x8B || data[pos + 1] == 0x8D) &&
+                    (data[pos + 2] & 0xC7) == 0x05) {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, data.data() + pos + 3, 4);
+                    const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
+                    if (tgt >= d_start && tgt < d_end) {
+                        raw_scheduler_rva = static_cast<std::uint32_t>(tgt);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve Print from "Invalid BrowserService Command %s" xref -> first E8 call target
+    std::uint32_t fn_print = 0;
+    {
+        const char* needle = "Invalid BrowserService Command %s";
+        const std::size_t nlen = std::strlen(needle);
+        std::uint32_t str_rva = 0;
+        for (std::uint32_t pos = rdata_sec->va; pos + nlen <= r_end; ++pos) {
+            if (std::memcmp(data.data() + pos, needle, nlen) == 0) {
+                str_rva = pos;
+                break;
+            }
+        }
+        if (str_rva != 0) {
+            for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
+                if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, data.data() + pos + 3, 4);
+                    if (static_cast<std::int64_t>(pos) + 7 + disp == str_rva) {
+                        for (std::uint32_t c = pos + 7; c + 5 <= std::min(pos + 0x40, t_end); ++c) {
+                            if (data[c] == 0xE8) {
+                                std::int32_t rel = 0;
+                                std::memcpy(&rel, data.data() + c + 1, 4);
+                                const std::int64_t tgt = static_cast<std::int64_t>(c) + 5 + rel;
+                                if (tgt >= text_sec->va && tgt < t_end) {
+                                    fn_print = static_cast<std::uint32_t>(tgt);
+                                    break;
+                                }
+                            }
+                        }
+                        if (fn_print) break;
+                    }
+                }
+            }
+        }
+    }
 
     const std::uint32_t raknet_peer_vt = key_vtables.count("RakNet::RakPeer") ? key_vtables["RakNet::RakPeer"] : 0;
     const std::uint32_t rbx_conn_vt = key_vtables.count("RBX::NetworkBase::RbxTransportConnection") ? key_vtables["RBX::NetworkBase::RbxTransportConnection"] : 0;
@@ -817,10 +875,26 @@ int main(int argc, char** argv) {
         std::cout << "[+] Discovered " << live_globals.size() << " live global pointers in .data.\n";
     }
 
-    // 6. Discover Luau luaL_Reg library function tables
+    // 6. Discover Luau luaL_Reg library function tables & luaopen_* functions
     auto luau_tables = discover_luau_tables(data, img_base, *text_sec, *rdata_sec);
     std::size_t total_luau_fns = 0;
-    for (const auto& lt : luau_tables) total_luau_fns += lt.funcs.size();
+    std::map<std::string, std::uint32_t> luaopen_funcs;
+    for (const auto& lt : luau_tables) {
+        total_luau_fns += lt.funcs.size();
+        for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
+            if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                std::int32_t disp = 0;
+                std::memcpy(&disp, data.data() + pos + 3, 4);
+                if (static_cast<std::int64_t>(pos) + 7 + disp == lt.table_rva) {
+                    const std::uint32_t fn = find_enclosing_func(funcs, pos);
+                    if (fn != 0) {
+                        luaopen_funcs[lt.lib_name] = fn;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (total_luau_fns > 0) {
         std::cout << "[+] Discovered " << total_luau_fns << " Luau library functions across "
                   << luau_tables.size() << " luaL_Reg tables.\n";
@@ -837,11 +911,27 @@ int main(int argc, char** argv) {
         hpp << "namespace Offsets {\n";
         hpp << "    constexpr std::uint64_t ImageBase = 0x" << std::hex << img_base << ";\n";
         hpp << "    constexpr std::uint32_t EntryPoint = 0x" << ep << ";\n";
+        if (fn_print) hpp << "    inline const uintptr_t Print = REBASE(0x" << fn_print << ");\n";
+        if (raw_scheduler_rva) hpp << "    inline const uintptr_t RawScheduler = REBASE(0x" << raw_scheduler_rva << ");\n";
         if (fn_task_defer) hpp << "    inline const uintptr_t TaskDefer = REBASE(0x" << fn_task_defer << ");\n";
         if (fn_sc_resume) hpp << "    inline const uintptr_t ScriptContextResume = REBASE(0x" << fn_sc_resume << ");\n";
         if (fn_get_vm_state) hpp << "    inline const uintptr_t GetScriptVMState = REBASE(0x" << fn_get_vm_state << ");\n";
         if (fn_conn_disc) hpp << "    inline const uintptr_t ConnectionDisconnect = REBASE(0x" << fn_conn_disc << ");\n";
         hpp << "\n";
+
+        if (fn_ib_push) {
+            hpp << "    namespace InstanceBridge {\n";
+            hpp << "        inline const uintptr_t Push = REBASE(0x" << fn_ib_push << ");\n";
+            hpp << "    } // namespace InstanceBridge\n\n";
+        }
+
+        if (!luaopen_funcs.empty()) {
+            hpp << "    namespace LuauOpen {\n";
+            for (const auto& [lib, rva] : luaopen_funcs) {
+                hpp << "        inline const uintptr_t luaopen_" << lib << " = REBASE(0x" << rva << ");\n";
+            }
+            hpp << "    } // namespace LuauOpen\n\n";
+        }
 
         if (anchor_results.count("Parent") && !anchor_results["Parent"].empty() && !anchor_results["Parent"][0].data_ptrs.empty()) {
             hpp << "    namespace RobloxProperty {\n";
