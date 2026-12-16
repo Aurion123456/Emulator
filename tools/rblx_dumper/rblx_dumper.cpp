@@ -1072,6 +1072,7 @@ static void print_usage() {
               << "  --out <dir>       Output directory (default: dump_out)\n"
               << "  --agent <dll>     Path to rblx_fault_agent.dll (default: next to exe)\n"
               << "  --kdrv            Use kernel driver (\\\\.\\RblxDumpDrv via kdmapper)\n"
+              << "  --unload-kdrv     Unload/detach \\\\.\\RblxDumpDrv device & symlink\n"
               << "  --external-only   Skip in-process page-fault agent; use VirtualProtectEx + RPM\n"
               << "  --no-pe           Skip writing reconstructed PE binary\n"
               << "  --no-instances    Skip live memory instance vtable scan\n";
@@ -1231,6 +1232,7 @@ int main(int argc, char* argv[]) {
     fs::path agent_dll = exe_dir.empty() ? fs::path("rblx_fault_agent.dll") : (exe_dir / "rblx_fault_agent.dll");
     bool external_only = false;
     bool use_kdrv = false;
+    bool unload_kdrv = false;
     bool write_pe = true;
     bool scan_instances = true;
 
@@ -1246,6 +1248,8 @@ int main(int argc, char* argv[]) {
             agent_dll = argv[++i];
         } else if (arg == "--kdrv") {
             use_kdrv = true;
+        } else if (arg == "--unload-kdrv") {
+            unload_kdrv = true;
         } else if (arg == "--external-only") {
             external_only = true;
         } else if (arg == "--no-pe") {
@@ -1256,6 +1260,22 @@ int main(int argc, char* argv[]) {
             print_usage();
             return 0;
         }
+    }
+
+    if (unload_kdrv) {
+        HandleGuard drv(CreateFileW(
+            RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!drv) {
+            std::cerr << "[!] Failed to open " << "\\\\.\\RblxDumpDrv" << ": " << last_error_str() << "\n";
+            return 1;
+        }
+        DWORD ret_b = 0;
+        if (!DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_UNLOAD), nullptr, 0, nullptr, 0, &ret_b, nullptr)) {
+            std::cerr << "[!] IOCTL_RBLX_UNLOAD failed: " << last_error_str() << "\n";
+            return 1;
+        }
+        std::cout << "[+] Unloaded \\\\.\\RblxDumpDrv device and driver object cleanly.\n";
+        return 0;
     }
 
     std::optional<DWORD> pid = explicit_pid ? explicit_pid : find_process_by_name(proc_name);

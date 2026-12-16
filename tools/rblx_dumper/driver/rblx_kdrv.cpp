@@ -64,7 +64,12 @@ NTKERNELAPI BOOLEAN NTAPI KeInsertQueueApc(
     _In_opt_ PVOID SystemArgument1,
     _In_opt_ PVOID SystemArgument2,
     _In_ KPRIORITY Increment);
+
+NTKERNELAPI VOID NTAPI ObMakeTemporaryObject(_In_ PVOID Object);
 }
+
+static PDRIVER_OBJECT g_driver_obj = nullptr;
+static PDEVICE_OBJECT g_device_obj = nullptr;
 
 #ifndef PAGE_EXECUTE_READ
 #define PAGE_EXECUTE_READ 0x20
@@ -278,6 +283,19 @@ static NTSTATUS handle_ioctl(PDEVICE_OBJECT, PIRP irp) {
         } else {
             st = STATUS_BUFFER_TOO_SMALL;
         }
+    } else if (code == IOCTL_RBLX_UNLOAD) {
+        UNICODE_STRING sym;
+        RtlInitUnicodeString(&sym, RBLX_KDRV_SYMLINK_NAME);
+        IoDeleteSymbolicLink(&sym);
+        if (g_device_obj) {
+            IoDeleteDevice(g_device_obj);
+            g_device_obj = nullptr;
+        }
+        if (g_driver_obj) {
+            ObMakeTemporaryObject(g_driver_obj);
+            g_driver_obj = nullptr;
+        }
+        st = STATUS_SUCCESS;
     }
 
     irp->IoStatus.Status = st;
@@ -313,6 +331,9 @@ static NTSTATUS RealDriverEntry(PDRIVER_OBJECT drv_obj, PUNICODE_STRING) {
         IoDeleteDevice(dev_obj);
         return st;
     }
+
+    g_driver_obj = drv_obj;
+    g_device_obj = dev_obj;
 
     drv_obj->MajorFunction[IRP_MJ_CREATE] = handle_create_close;
     drv_obj->MajorFunction[IRP_MJ_CLOSE] = handle_create_close;
