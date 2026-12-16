@@ -835,25 +835,26 @@ int main(int argc, char** argv) {
         }
     }
 
-    // GetScriptVMState: "serializationCounterOver10KBVer5" inside function containing `mov eax, [rcx+disp32]; ... cmp eax, 3`
+    // GetScriptVMState: "serializationCounterOver10KBVer5" inside function containing `mov eax, [rcx+disp32]`, `cmp eax, 3`, `add rcx, imm32`, `add rax, imm32`
     std::uint32_t fn_get_vm_state = 0;
     std::uint32_t luau_global_states_off = 0, luau_enc_state_off = 0;
     for (std::uint32_t fn : find_all_funcs_by_substr("serializationCounterOver10KBVer5")) {
         bool has_mov_rcx = false, has_cmp3 = false;
-        for (std::uint32_t pos = fn; pos + 6 <= std::min(fn + 0x20, t_end); ++pos) {
+        std::uint32_t gs_off = 0, es_off = 0;
+        for (std::uint32_t pos = fn; pos + 7 <= std::min(fn + 0x40, t_end); ++pos) {
             if (data[pos] == 0x8B && data[pos + 1] == 0x81) has_mov_rcx = true;
             if (data[pos] == 0x83 && data[pos + 1] == 0xF8 && data[pos + 2] == 0x03) has_cmp3 = true;
-        }
-        if (has_mov_rcx && has_cmp3) {
-            fn_get_vm_state = fn;
-            for (std::uint32_t k = fn; k + 7 <= std::min(fn + 0x40, t_end); ++k) {
-                if (data[k] == 0x48 && data[k + 1] == 0x81 && data[k + 2] == 0xC1 && luau_global_states_off == 0) {
-                    std::memcpy(&luau_global_states_off, data.data() + k + 3, 4);
-                }
-                if (data[k] == 0x48 && data[k + 1] == 0x05 && luau_enc_state_off == 0) {
-                    std::memcpy(&luau_enc_state_off, data.data() + k + 2, 4);
-                }
+            if (data[pos] == 0x48 && data[pos + 1] == 0x81 && data[pos + 2] == 0xC1 && gs_off == 0) {
+                std::memcpy(&gs_off, data.data() + pos + 3, 4);
             }
+            if (data[pos] == 0x48 && data[pos + 1] == 0x05 && es_off == 0) {
+                std::memcpy(&es_off, data.data() + pos + 2, 4);
+            }
+        }
+        if (has_mov_rcx && has_cmp3 && gs_off != 0 && es_off != 0) {
+            fn_get_vm_state = fn;
+            luau_global_states_off = gs_off;
+            luau_enc_state_off = es_off;
             break;
         }
     }
@@ -891,30 +892,69 @@ int main(int argc, char** argv) {
 
     // InstanceBridge::Push + lua_checkstack + luaO_pushfstring via "stack overflow"
     std::uint32_t fn_ib_push = 0, fn_checkstack = 0, fn_pushfstring = 0;
-    for (std::uint32_t fn : find_all_funcs_by_substr("stack overflow")) {
-        if (fn < 0x1800000 || fn > 0x2800000) continue;
-        // Look for `add rax, 0x10` (48 83 C0 10) inside Push
-        bool has_add10 = false;
-        for (std::uint32_t k = fn; k + 4 <= std::min(fn + 0x60, t_end); ++k) {
-            if (data[k] == 0x48 && data[k + 1] == 0x83 && data[k + 2] == 0xC0 && data[k + 3] == 0x10) {
-                has_add10 = true;
-                break;
+    {
+        const char* so_str = "stack overflow";
+        const std::size_t so_len = std::strlen(so_str) + 1;
+        std::unordered_set<std::uint32_t> so_rvas;
+        for (std::uint32_t pos = rdata_sec->va; pos + so_len <= r_end; ++pos) {
+            if (std::memcmp(data.data() + pos, so_str, so_len) == 0 && (pos == rdata_sec->va || data[pos - 1] == 0)) {
+                so_rvas.insert(pos);
             }
         }
-        if (has_add10) {
-            fn_ib_push = fn;
-            for (std::uint32_t k = fn + 0x40; k + 5 <= std::min(fn + 0x90, t_end); ++k) {
-                if (data[k] == 0xE8) {
-                    std::int32_t rel = 0;
-                    std::memcpy(&rel, data.data() + k + 1, 4);
-                    const std::int64_t tgt = static_cast<std::int64_t>(k) + 5 + rel;
-                    if (tgt >= text_sec->va && tgt < t_end) {
-                        if (!fn_checkstack) fn_checkstack = static_cast<std::uint32_t>(tgt);
-                        else if (!fn_pushfstring) { fn_pushfstring = static_cast<std::uint32_t>(tgt); break; }
+        for (std::uint32_t pos = 0x1800000; pos + 7 <= std::min<std::uint32_t>(0x2800000, t_end); ++pos) {
+            if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                std::int32_t disp = 0;
+                std::memcpy(&disp, data.data() + pos + 3, 4);
+                const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
+                if (tgt >= rdata_sec->va && tgt < r_end && so_rvas.count(static_cast<std::uint32_t>(tgt))) {
+                    const std::uint32_t fn = find_enclosing_func(funcs, pos);
+                    if (fn == 0) continue;
+                    bool has_add10 = false;
+                    for (std::uint32_t k = fn; k + 4 <= std::min(pos, t_end); ++k) {
+                        if (data[k] == 0x48 && data[k + 1] == 0x83 && data[k + 2] == 0xC0 && data[k + 3] == 0x10) {
+                            has_add10 = true;
+                            break;
+                        }
+                    }
+                    if (!has_add10) continue;
+                    std::uint32_t cs_call = 0, pf_call = 0;
+                    for (std::uint32_t k = fn; k + 5 <= pos; ++k) {
+                        if (data[k] == 0xE8) {
+                            std::int32_t rel = 0;
+                            std::memcpy(&rel, data.data() + k + 1, 4);
+                            cs_call = static_cast<std::uint32_t>(static_cast<std::int64_t>(k) + 5 + rel);
+                        }
+                    }
+                    for (std::uint32_t k = pos + 7; k + 5 <= std::min(pos + 0x20, t_end); ++k) {
+                        if (data[k] == 0xE8) {
+                            std::int32_t rel = 0;
+                            std::memcpy(&rel, data.data() + k + 1, 4);
+                            pf_call = static_cast<std::uint32_t>(static_cast<std::int64_t>(k) + 5 + rel);
+                            break;
+                        }
+                    }
+                    if (cs_call && pf_call && cs_call != pf_call) {
+                        fn_ib_push = fn;
+                        fn_checkstack = cs_call;
+                        fn_pushfstring = pf_call;
+                        break;
                     }
                 }
             }
-            break;
+        }
+    }
+
+    // FireProximityPrompt: function referencing both "triggered" and "action" in 0x3000000..0x4800000
+    std::uint32_t fn_fire_prox = 0;
+    {
+        auto trig_fns = find_all_funcs_by_substr("triggered");
+        auto act_fns = find_all_funcs_by_substr("action");
+        std::unordered_set<std::uint32_t> act_set(act_fns.begin(), act_fns.end());
+        for (std::uint32_t fn : trig_fns) {
+            if (fn >= 0x3000000 && fn <= 0x4800000 && act_set.count(fn)) {
+                fn_fire_prox = fn;
+                break;
+            }
         }
     }
 
@@ -1050,6 +1090,7 @@ int main(int argc, char** argv) {
         if (fn_sc_resume) hpp << "    inline const uintptr_t ScriptContextResume = REBASE(0x" << fn_sc_resume << ");\n";
         if (fn_get_vm_state) hpp << "    inline const uintptr_t GetScriptVMState = REBASE(0x" << fn_get_vm_state << ");\n";
         if (fn_conn_disc) hpp << "    inline const uintptr_t ConnectionDisconnect = REBASE(0x" << fn_conn_disc << ");\n";
+        if (fn_fire_prox) hpp << "    inline const uintptr_t FireProximityPrompt = REBASE(0x" << fn_fire_prox << ");\n";
         hpp << "\n";
 
         if (luau_global_states_off || luau_enc_state_off || fn_checkstack || fn_pushfstring || lua_dummy_node) {
