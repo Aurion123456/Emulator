@@ -532,7 +532,7 @@ static bool dump_via_pic_stub(DWORD pid,
     }
 
     HandleGuard proc(OpenProcess(
-        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
         FALSE, pid));
     if (!proc) {
         out_err = "OpenProcess(VM_OPERATION|VM_WRITE) failed: " + last_error_str();
@@ -693,6 +693,29 @@ static bool dump_via_pic_stub(DWORD pid,
                                       &flag_val, sizeof(flag_val), &rd) &&
                     flag_val == 0x1337) {
                     entered_stub = true;
+                } else {
+                    // Diagnostic: test if a signed MEM_IMAGE APC (kernel32!SetEvent) is delivered
+                    HandleGuard test_evt(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                    HANDLE dup_evt = nullptr;
+                    if (test_evt && DuplicateHandle(GetCurrentProcess(), test_evt.handle, proc.handle, &dup_evt, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                        auto fn_set_event = reinterpret_cast<std::uint64_t>(GetProcAddress(k32, "SetEvent"));
+                        for (DWORD tid : tids) {
+                            RblxQueueApcReq apc_req{};
+                            apc_req.tid = tid;
+                            apc_req.normal_routine = fn_set_event;
+                            apc_req.normal_context = reinterpret_cast<std::uint64_t>(dup_evt);
+                            DWORD ret_b = 0;
+                            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC),
+                                            &apc_req, sizeof(apc_req), nullptr, 0, &ret_b, nullptr);
+                        }
+                        if (WaitForSingleObject(test_evt.handle, 1000) == WAIT_OBJECT_0) {
+                            std::cout << "[diag] MEM_IMAGE APC (SetEvent) FIRED -> unbacked RWX was blocked, MEM_IMAGE works!" << std::endl;
+                        } else {
+                            std::cout << "[diag] MEM_IMAGE APC (SetEvent) did NOT fire -> threads not alertable or APCs blocked." << std::endl;
+                        }
+                    } else {
+                        std::cout << "[diag] DuplicateHandle failed: " << last_error_str() << std::endl;
+                    }
                 }
             }
         }
@@ -1069,6 +1092,7 @@ static void print_usage() {
     std::cout << "Usage: rblx_dumper.exe [options]\n"
               << "  --pid <id>        Attach to specific PID instead of RobloxPlayerBeta.exe\n"
               << "  --proc <name>     Target process name (default: RobloxPlayerBeta.exe)\n"
+              << "  --module <name>   Target module to dump (default: main process exe, e.g. RobloxPlayerBeta.dll)\n"
               << "  --out <dir>       Output directory (default: dump_out)\n"
               << "  --agent <dll>     Path to rblx_fault_agent.dll (default: next to exe)\n"
               << "  --kdrv            Use kernel driver (\\\\.\\RblxDumpDrv via kdmapper)\n"
@@ -1076,6 +1100,132 @@ static void print_usage() {
               << "  --external-only   Skip in-process page-fault agent; use VirtualProtectEx + RPM\n"
               << "  --no-pe           Skip writing reconstructed PE binary\n"
               << "  --no-instances    Skip live memory instance vtable scan\n";
+}
+
+static bool touch_pages_via_mem_image_apc(DWORD pid,
+                                          std::uintptr_t base,
+                                          std::uint32_t size,
+                                          std::string& out_err) {
+    HandleGuard drv(CreateFileW(
+        RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!drv) {
+        out_err = "Failed to open kernel driver: " + last_error_str();
+        return false;
+    }
+
+    HandleGuard proc(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, FALSE, pid));
+    if (!proc) {
+        out_err = "OpenProcess(QUERY|DUP_HANDLE) failed: " + last_error_str();
+        return false;
+    }
+
+    HandleGuard snap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+    if (!snap) {
+        out_err = "CreateToolhelp32Snapshot(SNAPTHREAD) failed: " + last_error_str();
+        return false;
+    }
+
+    std::vector<DWORD> tids;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap.handle, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid) tids.push_back(te.th32ThreadID);
+        } while (Thread32Next(snap.handle, &te));
+    }
+    if (tids.empty()) {
+        out_err = "No threads in target PID";
+        return false;
+    }
+
+    HandleGuard evt(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    HANDLE dup_evt = nullptr;
+    if (!evt || !DuplicateHandle(GetCurrentProcess(), evt.handle, proc.handle, &dup_evt, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        out_err = "DuplicateHandle(event) failed: " + last_error_str();
+        return false;
+    }
+
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    const auto fn_set_event = reinterpret_cast<std::uint64_t>(GetProcAddress(k32, "SetEvent"));
+    const auto fn_is_bad_read = reinterpret_cast<std::uint64_t>(GetProcAddress(k32, "IsBadReadPtr"));
+
+    // 1. Find an alertable thread using binary-grouped SetEvent APCs
+    DWORD alertable_tid = 0;
+    std::size_t lo = 0, hi = tids.size();
+    while (lo < hi) {
+        if (lo + 1 == hi) {
+            ResetEvent(evt.handle);
+            RblxQueueApcReq req{tids[lo], fn_set_event, reinterpret_cast<std::uint64_t>(dup_evt), 0};
+            DWORD rb = 0;
+            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &req, sizeof(req), nullptr, 0, &rb, nullptr);
+            if (WaitForSingleObject(evt.handle, 250) == WAIT_OBJECT_0) {
+                alertable_tid = tids[lo];
+            }
+            break;
+        }
+        std::size_t mid = lo + (hi - lo) / 2;
+        ResetEvent(evt.handle);
+        for (std::size_t i = lo; i < mid; ++i) {
+            RblxQueueApcReq req{tids[i], fn_set_event, reinterpret_cast<std::uint64_t>(dup_evt), 0};
+            DWORD rb = 0;
+            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &req, sizeof(req), nullptr, 0, &rb, nullptr);
+        }
+        if (WaitForSingleObject(evt.handle, 200) == WAIT_OBJECT_0) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+
+    if (alertable_tid == 0) {
+        out_err = "No alertable thread found for MEM_IMAGE APC";
+        return false;
+    }
+
+    // 2. Collect all PAGE_NOACCESS / PAGE_GUARD committed pages
+    std::vector<std::uintptr_t> guarded_pages;
+    std::uintptr_t cursor = base;
+    const std::uintptr_t end = base + size;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQueryEx(proc.handle, reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi))) {
+            cursor += rbx_fault::kPageSize;
+            continue;
+        }
+        std::uintptr_t region_end = std::min(end, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+        if (mbi.State == MEM_COMMIT && ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)) {
+            for (std::uintptr_t p = cursor; p < region_end; p += rbx_fault::kPageSize) {
+                guarded_pages.push_back(p);
+            }
+        }
+        cursor = region_end;
+    }
+
+    std::cout << "[*] Found alertable TID " << alertable_tid << " | Touching "
+              << guarded_pages.size() << " guarded pages via MEM_IMAGE APC (IsBadReadPtr)..." << std::endl;
+
+    constexpr std::size_t kBatch = 512;
+    for (std::size_t i = 0; i < guarded_pages.size(); i += kBatch) {
+        std::size_t batch_end = std::min(guarded_pages.size(), i + kBatch);
+        ResetEvent(evt.handle);
+        for (std::size_t j = i; j < batch_end; ++j) {
+            RblxQueueApcReq req{alertable_tid, fn_is_bad_read, static_cast<std::uint64_t>(guarded_pages[j]), 1ULL};
+            DWORD rb = 0;
+            DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &req, sizeof(req), nullptr, 0, &rb, nullptr);
+        }
+        RblxQueueApcReq done_req{alertable_tid, fn_set_event, reinterpret_cast<std::uint64_t>(dup_evt), 0};
+        DWORD rb = 0;
+        DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC), &done_req, sizeof(done_req), nullptr, 0, &rb, nullptr);
+        if (WaitForSingleObject(evt.handle, 3000) != WAIT_OBJECT_0) {
+            out_err = "MEM_IMAGE APC batch timed out at " + std::to_string(i) + "/" + std::to_string(guarded_pages.size());
+            return false;
+        }
+        if ((batch_end % 4096) == 0 || batch_end == guarded_pages.size()) {
+            std::cout << "\r[*] MEM_IMAGE APC faulted: " << batch_end << "/" << guarded_pages.size() << std::flush;
+        }
+    }
+    if (!guarded_pages.empty()) std::cout << "\n";
+    return true;
 }
 
 static bool dump_via_kdrv(DWORD pid,
@@ -1225,6 +1375,7 @@ int main(int argc, char* argv[]) {
     using namespace rbx_dump;
 
     std::string proc_name = "RobloxPlayerBeta.exe";
+    std::string target_mod_name;
     std::optional<DWORD> explicit_pid;
     fs::path out_dir = "dump_out";
     fs::path exe_dir = fs::path(argv[0]).parent_path();
@@ -1242,6 +1393,8 @@ int main(int argc, char* argv[]) {
             explicit_pid = static_cast<DWORD>(std::stoul(argv[++i]));
         } else if (arg == "--proc" && i + 1 < argc) {
             proc_name = argv[++i];
+        } else if (arg == "--module" && i + 1 < argc) {
+            target_mod_name = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
             out_dir = argv[++i];
         } else if (arg == "--agent" && i + 1 < argc) {
@@ -1301,12 +1454,20 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    const ModuleInfo* main_mod = &modules.front();
+    const std::string wanted_mod = target_mod_name.empty() ? proc_name : target_mod_name;
+    const ModuleInfo* main_mod = nullptr;
     for (const auto& m : modules) {
-        if (to_lower(m.name) == to_lower(proc_name)) {
+        if (to_lower(m.name) == to_lower(wanted_mod)) {
             main_mod = &m;
             break;
         }
+    }
+    if (!main_mod) {
+        if (!target_mod_name.empty()) {
+            std::cerr << "[!] Module not found in PID " << *pid << ": " << target_mod_name << "\n";
+            return 1;
+        }
+        main_mod = &modules.front();
     }
 
     std::cout << "[+] Attached PID " << *pid << " | Main: " << main_mod->name
@@ -1321,19 +1482,19 @@ int main(int argc, char* argv[]) {
     std::vector<std::uint8_t> image;
 
     if (use_kdrv) {
-        std::string stub_err;
-        if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, true, stats, image, stub_err)) {
-            std::cout << "[+] Kernel-APC PIC page-fault stub completed.\n";
+        std::string touch_err;
+        if (touch_pages_via_mem_image_apc(*pid, main_mod->base, main_mod->size, touch_err)) {
+            std::cout << "[+] MEM_IMAGE APC page-fault touch completed.\n";
         } else {
-            std::cerr << "[!] Kernel-APC PIC stub unavailable (" << stub_err
-                      << "); falling back to kernel MmCopyVirtualMemory.\n";
-            std::string kdrv_err;
-            if (dump_via_kdrv(*pid, main_mod->base, main_mod->size, stats, image, kdrv_err)) {
-                std::cout << "[+] Kernel driver dump completed.\n";
-            } else {
-                std::cerr << "[!] Kernel driver unavailable (" << kdrv_err
-                          << "); falling back...\n";
-            }
+            std::cerr << "[!] MEM_IMAGE APC touch skipped (" << touch_err << ")\n";
+        }
+
+        std::string kdrv_err;
+        if (dump_via_kdrv(*pid, main_mod->base, main_mod->size, stats, image, kdrv_err)) {
+            std::cout << "[+] Kernel driver dump completed.\n";
+        } else {
+            std::cerr << "[!] Kernel driver unavailable (" << kdrv_err
+                      << "); falling back...\n";
         }
     }
 
