@@ -15,6 +15,19 @@ try {
            "cl /nologo /std:c++20 /O2 /W4 /EHsc /Foout\ rblx_dumper.cpp /link /OUT:out\rblx_dumper.exe"
     cmd.exe /c $cmd
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    # Build native C++ decrypt_rbx.exe if Unicorn SDK is available
+    $ucDir = python -c "import unicorn, os; print(os.path.dirname(unicorn.__file__))" 2>$null
+    if ($ucDir -and (Test-Path (Join-Path $ucDir "lib\unicorn.lib"))) {
+        $ucInc = Join-Path $ucDir "include"
+        $ucLib = Join-Path $ucDir "lib\unicorn.lib"
+        $ucDll = Join-Path $ucDir "lib\unicorn.dll"
+        $cmd2 = "`"$vcvars`" >nul && " +
+                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$ucInc`" /Foout\ decrypt_rbx.cpp /link `"$ucLib`" /OUT:out\decrypt_rbx.exe"
+        cmd.exe /c $cmd2
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item -Force $ucDll (Join-Path $PSScriptRoot "out\unicorn.dll")
+    }
 } finally {
     Pop-Location
 }
