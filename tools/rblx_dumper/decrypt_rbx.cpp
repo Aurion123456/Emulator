@@ -1050,28 +1050,43 @@ static std::uint32_t rebuild_idata_after_lazy(std::vector<std::uint8_t>& img,
         std::vector<std::string> funcs;
     };
     std::vector<Block> blocks;
-    Block cur{};
+    std::uint32_t span_start = 0;
+    std::vector<std::pair<std::string, std::string>> span_entries;
+    auto flush_span = [&]() {
+        if (span_entries.empty()) return;
+        std::unordered_map<std::string, int> counts;
+        for (const auto& [d, _] : span_entries) {
+            std::string low = d;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            counts[d] += (low == "kernelbase.dll" || low == "ntdll.dll") ? 1 : 3;
+        }
+        std::string best_dll = span_entries.front().first;
+        int best_score = -1;
+        for (const auto& [d, sc] : counts) {
+            if (sc > best_score) {
+                best_score = sc;
+                best_dll = d;
+            }
+        }
+        Block b{};
+        b.first_thunk = span_start;
+        b.dll = std::move(best_dll);
+        for (const auto& [_, fn] : span_entries) b.funcs.push_back(fn);
+        blocks.push_back(std::move(b));
+        span_entries.clear();
+    };
     for (std::uint32_t rva = iat_start; rva + 8 <= iat_end; rva += 8) {
         std::uint64_t v = 0;
         std::memcpy(&v, img.data() + rva, 8);
         auto it = export_map.find(v);
         if (it != export_map.end()) {
-            if (cur.funcs.empty()) {
-                cur.first_thunk = rva;
-                cur.dll = it->second.first;
-                cur.funcs.push_back(it->second.second);
-            } else if (cur.dll == it->second.first) {
-                cur.funcs.push_back(it->second.second);
-            } else {
-                blocks.push_back(std::move(cur));
-                cur = Block{rva, it->second.first, {it->second.second}};
-            }
-        } else if (!cur.funcs.empty()) {
-            blocks.push_back(std::move(cur));
-            cur = Block{};
+            if (span_entries.empty()) span_start = rva;
+            span_entries.emplace_back(it->second.first, it->second.second);
+        } else {
+            flush_span();
         }
     }
-    if (!cur.funcs.empty()) blocks.push_back(std::move(cur));
+    flush_span();
     if (blocks.empty()) return 0;
 
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
