@@ -792,25 +792,143 @@ int main(int argc, char** argv) {
         return 0;
     };
 
+    auto find_all_funcs_by_substr = [&](const char* needle) -> std::vector<std::uint32_t> {
+        std::vector<std::uint32_t> out;
+        const std::size_t nlen = std::strlen(needle);
+        std::unordered_set<std::uint32_t> str_rvas;
+        for (std::uint32_t pos = rdata_sec->va; pos + nlen <= r_end; ++pos) {
+            if (std::memcmp(data.data() + pos, needle, nlen) == 0) {
+                str_rvas.insert(pos);
+                if (str_rvas.size() >= 8) break;
+            }
+        }
+        if (str_rvas.empty()) return out;
+        for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
+            if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
+                std::int32_t disp = 0;
+                std::memcpy(&disp, data.data() + pos + 3, 4);
+                const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
+                if (tgt >= rdata_sec->va && tgt < r_end && str_rvas.count(static_cast<std::uint32_t>(tgt))) {
+                    const std::uint32_t fn = find_enclosing_func(funcs, pos);
+                    if (fn != 0) out.push_back(fn);
+                }
+            }
+        }
+        return out;
+    };
+
     const std::uint32_t fn_sc_resume = find_func_by_substr("Script execution cancelled");
-    const std::uint32_t fn_get_vm_state = find_func_by_substr("serializationCounterOver10KBVer5");
     const std::uint32_t fn_conn_disc = find_func_by_substr("Function Connection.Disconnect is not safe to ca");
     const std::uint32_t fn_task_defer = find_func_by_substr("too small.");
-    const std::uint32_t fn_ib_push = find_func_by_substr("ork_StreamingSolver");
 
-    // Resolve RawScheduler from "AppInitializer" function's .data pointer
+    // Task::Spawn, Delay, Wait, Cancel follow TaskDefer in .pdata
+    std::uint32_t fn_task_spawn = 0, fn_task_delay = 0, fn_task_wait = 0, fn_task_cancel = 0;
+    if (fn_task_defer != 0) {
+        for (std::size_t i = 0; i + 4 < funcs.size(); ++i) {
+            if (funcs[i].BeginAddress == fn_task_defer) {
+                fn_task_spawn = funcs[i + 1].BeginAddress;
+                fn_task_delay = funcs[i + 2].BeginAddress;
+                fn_task_wait = funcs[i + 3].BeginAddress;
+                fn_task_cancel = funcs[i + 4].BeginAddress;
+                break;
+            }
+        }
+    }
+
+    // GetScriptVMState: "serializationCounterOver10KBVer5" inside function containing `cmp eax, 3` (83 F8 03)
+    std::uint32_t fn_get_vm_state = 0;
+    std::uint32_t luau_global_states_off = 0, luau_enc_state_off = 0;
+    for (std::uint32_t fn : find_all_funcs_by_substr("serializationCounterOver10KBVer5")) {
+        for (std::uint32_t pos = fn; pos + 3 <= std::min(fn + 0x40, t_end); ++pos) {
+            if (data[pos] == 0x83 && data[pos + 1] == 0xF8 && data[pos + 2] == 0x03) {
+                fn_get_vm_state = fn;
+                // Extract `add rcx, imm32` (48 81 C1 ...) and `add rax, imm32` (48 05 ...)
+                for (std::uint32_t k = fn; k + 7 <= std::min(fn + 0x40, t_end); ++k) {
+                    if (data[k] == 0x48 && data[k + 1] == 0x81 && data[k + 2] == 0xC1 && luau_global_states_off == 0) {
+                        std::memcpy(&luau_global_states_off, data.data() + k + 3, 4);
+                    }
+                    if (data[k] == 0x48 && data[k + 1] == 0x05 && luau_enc_state_off == 0) {
+                        std::memcpy(&luau_enc_state_off, data.data() + k + 2, 4);
+                    }
+                }
+                break;
+            }
+        }
+        if (fn_get_vm_state != 0) break;
+    }
+
+    // LuaVMLoad: called in the same caller function shortly after GetScriptVMState
+    std::uint32_t fn_lua_vm_load = 0;
+    if (fn_get_vm_state != 0) {
+        for (std::uint32_t pos = text_sec->va; pos + 5 <= t_end; ++pos) {
+            if (data[pos] == 0xE8) {
+                std::int32_t rel = 0;
+                std::memcpy(&rel, data.data() + pos + 1, 4);
+                if (static_cast<std::int64_t>(pos) + 5 + rel == fn_get_vm_state) {
+                    const std::uint32_t caller_fn = find_enclosing_func(funcs, pos);
+                    if (caller_fn != 0) {
+                        for (std::uint32_t c = pos + 5; c + 5 <= std::min(pos + 0x250, t_end); ++c) {
+                            if (data[c] == 0xE8) {
+                                std::int32_t r2 = 0;
+                                std::memcpy(&r2, data.data() + c + 1, 4);
+                                const std::int64_t tgt = static_cast<std::int64_t>(c) + 5 + r2;
+                                if (tgt >= text_sec->va && tgt < t_end && tgt != fn_get_vm_state) {
+                                    // Heuristic: LuaVMLoad is near GetScriptVMState in 0x2000000..0x2100000
+                                    if (tgt >= 0x1F00000 && tgt <= 0x2200000 && std::abs(static_cast<std::int64_t>(tgt) - fn_get_vm_state) < 0x20000) {
+                                        fn_lua_vm_load = static_cast<std::uint32_t>(tgt);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (fn_lua_vm_load) break;
+                }
+            }
+        }
+    }
+
+    // InstanceBridge::Push + lua_checkstack + luaO_pushfstring via "stack overflow"
+    std::uint32_t fn_ib_push = 0, fn_checkstack = 0, fn_pushfstring = 0;
+    for (std::uint32_t fn : find_all_funcs_by_substr("stack overflow")) {
+        // Look for `add rax, 0x10` (48 83 C0 10) inside Push
+        bool has_add10 = false;
+        for (std::uint32_t k = fn; k + 4 <= std::min(fn + 0x60, t_end); ++k) {
+            if (data[k] == 0x48 && data[k + 1] == 0x83 && data[k + 2] == 0xC0 && data[k + 3] == 0x10) {
+                has_add10 = true;
+                break;
+            }
+        }
+        if (has_add10) {
+            fn_ib_push = fn;
+            for (std::uint32_t k = fn + 0x40; k + 5 <= std::min(fn + 0x90, t_end); ++k) {
+                if (data[k] == 0xE8) {
+                    std::int32_t rel = 0;
+                    std::memcpy(&rel, data.data() + k + 1, 4);
+                    const std::int64_t tgt = static_cast<std::int64_t>(k) + 5 + rel;
+                    if (tgt >= text_sec->va && tgt < t_end) {
+                        if (!fn_checkstack) fn_checkstack = static_cast<std::uint32_t>(tgt);
+                        else if (!fn_pushfstring) { fn_pushfstring = static_cast<std::uint32_t>(tgt); break; }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    // Resolve RawScheduler from "AppInitializer" function's .data BSS pointer
     std::uint32_t raw_scheduler_rva = 0;
     {
         const std::uint32_t fn_app_init = find_func_by_substr("AppInitializer");
         if (fn_app_init != 0) {
-            for (std::uint32_t pos = fn_app_init; pos + 7 <= std::min(fn_app_init + 0x200, t_end); ++pos) {
+            for (std::uint32_t pos = fn_app_init; pos + 7 <= std::min(fn_app_init + 0x300, t_end); ++pos) {
                 if ((data[pos] == 0x48 || data[pos] == 0x4C) &&
                     (data[pos + 1] == 0x8B || data[pos + 1] == 0x8D) &&
                     (data[pos + 2] & 0xC7) == 0x05) {
                     std::int32_t disp = 0;
                     std::memcpy(&disp, data.data() + pos + 3, 4);
                     const std::int64_t tgt = static_cast<std::int64_t>(pos) + 7 + disp;
-                    if (tgt >= d_start && tgt < d_end) {
+                    if (tgt >= d_start + 0x1000000 && tgt < d_end) {
                         raw_scheduler_rva = static_cast<std::uint32_t>(tgt);
                         break;
                     }
@@ -860,7 +978,11 @@ int main(int argc, char** argv) {
     const std::uint32_t rbx_send = rbx_conn_vt ? read_vt_slot(rbx_conn_vt, 7) : 0;
     const std::uint32_t rbx_send_raw = rbx_conn_vt ? read_vt_slot(rbx_conn_vt, 6) : 0;
     std::uint32_t client_main_vt = 0, client_iface_vt = 0, client_on_recv = 0;
-    if (client_vtables.size() >= 2) {
+    if (client_vtables.size() >= 3) {
+        client_iface_vt = client_vtables[1];
+        client_main_vt = client_vtables[2];
+        client_on_recv = read_vt_slot(client_iface_vt, 2);
+    } else if (client_vtables.size() == 2) {
         client_iface_vt = client_vtables[0];
         client_main_vt = client_vtables[1];
         client_on_recv = read_vt_slot(client_iface_vt, 2);
@@ -913,11 +1035,25 @@ int main(int argc, char** argv) {
         hpp << "    constexpr std::uint32_t EntryPoint = 0x" << ep << ";\n";
         if (fn_print) hpp << "    inline const uintptr_t Print = REBASE(0x" << fn_print << ");\n";
         if (raw_scheduler_rva) hpp << "    inline const uintptr_t RawScheduler = REBASE(0x" << raw_scheduler_rva << ");\n";
+        if (fn_lua_vm_load) hpp << "    inline const uintptr_t LuaVMLoad = REBASE(0x" << fn_lua_vm_load << ");\n";
         if (fn_task_defer) hpp << "    inline const uintptr_t TaskDefer = REBASE(0x" << fn_task_defer << ");\n";
+        if (fn_task_spawn) hpp << "    inline const uintptr_t TaskSpawn = REBASE(0x" << fn_task_spawn << ");\n";
+        if (fn_task_delay) hpp << "    inline const uintptr_t TaskDelay = REBASE(0x" << fn_task_delay << ");\n";
+        if (fn_task_wait) hpp << "    inline const uintptr_t TaskWait = REBASE(0x" << fn_task_wait << ");\n";
+        if (fn_task_cancel) hpp << "    inline const uintptr_t TaskCancel = REBASE(0x" << fn_task_cancel << ");\n";
         if (fn_sc_resume) hpp << "    inline const uintptr_t ScriptContextResume = REBASE(0x" << fn_sc_resume << ");\n";
         if (fn_get_vm_state) hpp << "    inline const uintptr_t GetScriptVMState = REBASE(0x" << fn_get_vm_state << ");\n";
         if (fn_conn_disc) hpp << "    inline const uintptr_t ConnectionDisconnect = REBASE(0x" << fn_conn_disc << ");\n";
         hpp << "\n";
+
+        if (luau_global_states_off || luau_enc_state_off || fn_checkstack || fn_pushfstring) {
+            hpp << "    namespace Luau {\n";
+            if (luau_global_states_off) hpp << "        inline constexpr uintptr_t GlobalStates = 0x" << luau_global_states_off << ";\n";
+            if (luau_enc_state_off) hpp << "        inline constexpr uintptr_t EncryptedState = 0x" << luau_enc_state_off << ";\n";
+            if (fn_checkstack) hpp << "        inline const uintptr_t lua_checkstack = REBASE(0x" << fn_checkstack << ");\n";
+            if (fn_pushfstring) hpp << "        inline const uintptr_t luaO_pushfstring = REBASE(0x" << fn_pushfstring << ");\n";
+            hpp << "    } // namespace Luau\n\n";
+        }
 
         if (fn_ib_push) {
             hpp << "    namespace InstanceBridge {\n";
