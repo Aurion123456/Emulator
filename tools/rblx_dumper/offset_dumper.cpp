@@ -835,26 +835,27 @@ int main(int argc, char** argv) {
         }
     }
 
-    // GetScriptVMState: "serializationCounterOver10KBVer5" inside function containing `cmp eax, 3` (83 F8 03)
+    // GetScriptVMState: "serializationCounterOver10KBVer5" inside function containing `mov eax, [rcx+disp32]; ... cmp eax, 3`
     std::uint32_t fn_get_vm_state = 0;
     std::uint32_t luau_global_states_off = 0, luau_enc_state_off = 0;
     for (std::uint32_t fn : find_all_funcs_by_substr("serializationCounterOver10KBVer5")) {
-        for (std::uint32_t pos = fn; pos + 3 <= std::min(fn + 0x40, t_end); ++pos) {
-            if (data[pos] == 0x83 && data[pos + 1] == 0xF8 && data[pos + 2] == 0x03) {
-                fn_get_vm_state = fn;
-                // Extract `add rcx, imm32` (48 81 C1 ...) and `add rax, imm32` (48 05 ...)
-                for (std::uint32_t k = fn; k + 7 <= std::min(fn + 0x40, t_end); ++k) {
-                    if (data[k] == 0x48 && data[k + 1] == 0x81 && data[k + 2] == 0xC1 && luau_global_states_off == 0) {
-                        std::memcpy(&luau_global_states_off, data.data() + k + 3, 4);
-                    }
-                    if (data[k] == 0x48 && data[k + 1] == 0x05 && luau_enc_state_off == 0) {
-                        std::memcpy(&luau_enc_state_off, data.data() + k + 2, 4);
-                    }
-                }
-                break;
-            }
+        bool has_mov_rcx = false, has_cmp3 = false;
+        for (std::uint32_t pos = fn; pos + 6 <= std::min(fn + 0x20, t_end); ++pos) {
+            if (data[pos] == 0x8B && data[pos + 1] == 0x81) has_mov_rcx = true;
+            if (data[pos] == 0x83 && data[pos + 1] == 0xF8 && data[pos + 2] == 0x03) has_cmp3 = true;
         }
-        if (fn_get_vm_state != 0) break;
+        if (has_mov_rcx && has_cmp3) {
+            fn_get_vm_state = fn;
+            for (std::uint32_t k = fn; k + 7 <= std::min(fn + 0x40, t_end); ++k) {
+                if (data[k] == 0x48 && data[k + 1] == 0x81 && data[k + 2] == 0xC1 && luau_global_states_off == 0) {
+                    std::memcpy(&luau_global_states_off, data.data() + k + 3, 4);
+                }
+                if (data[k] == 0x48 && data[k + 1] == 0x05 && luau_enc_state_off == 0) {
+                    std::memcpy(&luau_enc_state_off, data.data() + k + 2, 4);
+                }
+            }
+            break;
+        }
     }
 
     // LuaVMLoad: called in the same caller function shortly after GetScriptVMState
@@ -891,6 +892,7 @@ int main(int argc, char** argv) {
     // InstanceBridge::Push + lua_checkstack + luaO_pushfstring via "stack overflow"
     std::uint32_t fn_ib_push = 0, fn_checkstack = 0, fn_pushfstring = 0;
     for (std::uint32_t fn : find_all_funcs_by_substr("stack overflow")) {
+        if (fn < 0x1800000 || fn > 0x2800000) continue;
         // Look for `add rax, 0x10` (48 83 C0 10) inside Push
         bool has_add10 = false;
         for (std::uint32_t k = fn; k + 4 <= std::min(fn + 0x60, t_end); ++k) {
@@ -1001,8 +1003,12 @@ int main(int argc, char** argv) {
     auto luau_tables = discover_luau_tables(data, img_base, *text_sec, *rdata_sec);
     std::size_t total_luau_fns = 0;
     std::map<std::string, std::uint32_t> luaopen_funcs;
+    std::uint32_t lua_dummy_node = 0;
     for (const auto& lt : luau_tables) {
         total_luau_fns += lt.funcs.size();
+        if (lt.lib_name == "Bit32") {
+            lua_dummy_node = lt.table_rva + static_cast<std::uint32_t>((lt.funcs.size() + 1) * 16);
+        }
         for (std::uint32_t pos = text_sec->va; pos + 7 <= t_end; ++pos) {
             if ((data[pos] == 0x48 || data[pos] == 0x4C) && data[pos + 1] == 0x8D && (data[pos + 2] & 0xC7) == 0x05) {
                 std::int32_t disp = 0;
@@ -1046,10 +1052,11 @@ int main(int argc, char** argv) {
         if (fn_conn_disc) hpp << "    inline const uintptr_t ConnectionDisconnect = REBASE(0x" << fn_conn_disc << ");\n";
         hpp << "\n";
 
-        if (luau_global_states_off || luau_enc_state_off || fn_checkstack || fn_pushfstring) {
+        if (luau_global_states_off || luau_enc_state_off || fn_checkstack || fn_pushfstring || lua_dummy_node) {
             hpp << "    namespace Luau {\n";
             if (luau_global_states_off) hpp << "        inline constexpr uintptr_t GlobalStates = 0x" << luau_global_states_off << ";\n";
             if (luau_enc_state_off) hpp << "        inline constexpr uintptr_t EncryptedState = 0x" << luau_enc_state_off << ";\n";
+            if (lua_dummy_node) hpp << "        inline const uintptr_t LuaH_DummyNode = REBASE(0x" << lua_dummy_node << ");\n";
             if (fn_checkstack) hpp << "        inline const uintptr_t lua_checkstack = REBASE(0x" << fn_checkstack << ");\n";
             if (fn_pushfstring) hpp << "        inline const uintptr_t luaO_pushfstring = REBASE(0x" << fn_pushfstring << ");\n";
             hpp << "    } // namespace Luau\n\n";
