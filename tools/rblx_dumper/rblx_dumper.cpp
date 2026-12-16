@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "rblx_fault_ipc.h"
+#include "driver/rblx_kdrv_ioctl.h"
 
 namespace fs = std::filesystem;
 
@@ -1033,9 +1034,69 @@ static void print_usage() {
               << "  --proc <name>     Target process name (default: RobloxPlayerBeta.exe)\n"
               << "  --out <dir>       Output directory (default: dump_out)\n"
               << "  --agent <dll>     Path to rblx_fault_agent.dll (default: next to exe)\n"
+              << "  --kdrv            Use kernel driver (\\\\.\\RblxDumpDrv via kdmapper)\n"
               << "  --external-only   Skip in-process page-fault agent; use VirtualProtectEx + RPM\n"
               << "  --no-pe           Skip writing reconstructed PE binary\n"
               << "  --no-instances    Skip live memory instance vtable scan\n";
+}
+
+static bool dump_via_kdrv(DWORD pid,
+                          std::uintptr_t base,
+                          std::uint32_t size,
+                          DumpStats& stats,
+                          std::vector<std::uint8_t>& out_image,
+                          std::string& out_err) {
+    HandleGuard drv(CreateFileW(
+        RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!drv) {
+        out_err = "CreateFileW(\\\\.\\RblxDumpDrv) failed: " + last_error_str();
+        return false;
+    }
+
+    RblxPingOut ping{};
+    DWORD bytes = 0;
+    if (!DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_PING), nullptr, 0, &ping, sizeof(ping), &bytes, nullptr) ||
+        ping.magic != 0x5242584B) {
+        out_err = "Kernel driver ping failed: " + last_error_str();
+        return false;
+    }
+
+    out_image.assign(size, 0);
+    stats = DumpStats{};
+    const std::uint32_t total_pages =
+        static_cast<std::uint32_t>((static_cast<std::size_t>(size) + rbx_fault::kPageSize - 1) / rbx_fault::kPageSize);
+
+    RblxDumpPageResp resp{};
+    for (std::uint32_t idx = 0; idx < total_pages; ++idx) {
+        const std::size_t offset = static_cast<std::size_t>(idx) * rbx_fault::kPageSize;
+        const std::uint32_t step = static_cast<std::uint32_t>(
+            std::min<std::size_t>(rbx_fault::kPageSize, size - offset));
+
+        RblxDumpPageReq req{};
+        req.pid = pid;
+        req.page_va = static_cast<unsigned long long>(base + offset);
+        req.size = step;
+        req.allow_unprotect = 1;
+
+        DWORD ret_bytes = 0;
+        if (DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_DUMP_PAGE), &req, sizeof(req), &resp, sizeof(resp), &ret_bytes, nullptr) &&
+            resp.bytes_read > 0) {
+            std::memcpy(out_image.data() + offset, resp.data, std::min<std::size_t>(step, resp.bytes_read));
+            if (resp.status_tag == 0) {
+                ++stats.direct;
+            } else {
+                ++stats.unprotected;
+            }
+        } else {
+            ++stats.failed;
+        }
+
+        if ((idx % 4096) == 0 && idx > 0) {
+            std::cout << "\r[*] Kernel dumping pages: " << idx << "/" << total_pages << std::flush;
+        }
+    }
+    if (total_pages >= 4096) std::cout << "\n";
+    return true;
 }
 
 static std::vector<InstanceCandidate> scan_live_instances(
@@ -1132,6 +1193,7 @@ int main(int argc, char* argv[]) {
     fs::path stub_dll = exe_dir.empty() ? fs::path("rblx_pic_stub.dll") : (exe_dir / "rblx_pic_stub.dll");
     fs::path agent_dll = exe_dir.empty() ? fs::path("rblx_fault_agent.dll") : (exe_dir / "rblx_fault_agent.dll");
     bool external_only = false;
+    bool use_kdrv = false;
     bool write_pe = true;
     bool scan_instances = true;
 
@@ -1145,6 +1207,8 @@ int main(int argc, char* argv[]) {
             out_dir = argv[++i];
         } else if (arg == "--agent" && i + 1 < argc) {
             agent_dll = argv[++i];
+        } else if (arg == "--kdrv") {
+            use_kdrv = true;
         } else if (arg == "--external-only") {
             external_only = true;
         } else if (arg == "--no-pe") {
@@ -1199,7 +1263,17 @@ int main(int argc, char* argv[]) {
     DumpStats stats{};
     std::vector<std::uint8_t> image;
 
-    if (!external_only) {
+    if (use_kdrv) {
+        std::string kdrv_err;
+        if (dump_via_kdrv(*pid, main_mod->base, main_mod->size, stats, image, kdrv_err)) {
+            std::cout << "[+] Kernel driver dump completed.\n";
+        } else {
+            std::cerr << "[!] Kernel driver unavailable (" << kdrv_err
+                      << "); falling back...\n";
+        }
+    }
+
+    if (image.empty() && !external_only) {
         std::string stub_err;
         if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, stats, image, stub_err)) {
             std::cout << "[+] In-process PIC page-fault stub completed.\n";
