@@ -760,18 +760,25 @@ int main(int argc, char* argv[]) {
             }
             UcInstance& inst = *inst_ptr;
 
-            for (std::uint32_t rva = b_start; rva < b_end; rva += kClusterSize) {
-                const std::uint32_t r_end = std::min(rva + kClusterSize, cfg.text_end);
-                bool has_enc = false;
-                for (std::uint32_t p = rva; p + 0x1000 <= r_end; p += 0x1000) {
-                    const auto* src_p = merge_better_only ? out_bytes.data() : client_bytes.data();
-                    if (calc_entropy(src_p + p, 0x1000) > 7.2) {
-                        has_enc = true;
-                        break;
-                    }
+            if (merge_better_only) {
+                std::uint8_t cur16[16]{};
+                uc_mem_read(inst.uc, cfg.secret_base + b_start, cur16, 16);
+                if (std::memcmp(cur16, client_bytes.data() + b_start, 16) == 0) {
+                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, b_start, 2);
                 }
-                if (has_enc) {
-                    run_fault_cluster(inst, cfg, h_bytes, client_bytes, rva, merge_better_only ? 3 : 2);
+            } else {
+                for (std::uint32_t rva = b_start; rva < b_end; rva += kClusterSize) {
+                    const std::uint32_t r_end = std::min(rva + kClusterSize, cfg.text_end);
+                    bool has_enc = false;
+                    for (std::uint32_t p = rva; p + 0x1000 <= r_end; p += 0x1000) {
+                        if (calc_entropy(client_bytes.data() + p, 0x1000) > 7.2) {
+                            has_enc = true;
+                            break;
+                        }
+                    }
+                    if (has_enc) {
+                        run_fault_cluster(inst, cfg, h_bytes, client_bytes, rva, 2);
+                    }
                 }
             }
 
@@ -805,22 +812,41 @@ int main(int argc, char* argv[]) {
     }
 
     std::vector<std::pair<std::uint32_t, std::uint32_t>> missed;
-    for (std::uint32_t rva = cfg.text_rva; rva < cfg.text_end; rva += kClusterSize) {
-        const std::uint32_t r_end = std::min(rva + kClusterSize, cfg.text_end);
-        for (std::uint32_t p = rva; p + 0x1000 <= r_end; p += 0x1000) {
-            if (calc_entropy(out_bytes.data() + p, 0x1000) > 7.2) {
-                missed.emplace_back(rva, r_end);
-                break;
-            }
+    for (std::uint32_t p = cfg.text_rva; p + 0x1000 <= cfg.text_end; p += 0x1000) {
+        if (calc_entropy(out_bytes.data() + p, 0x1000) > 7.2) {
+            missed.emplace_back(p, p + 0x1000);
         }
     }
 
     if (!missed.empty()) {
-        std::cout << "[*] Pass 2: retrying " << missed.size() << " missed clusters..." << std::endl;
+        std::cout << "[*] Pass 2: retrying " << missed.size() << " missed pages..." << std::endl;
         next_idx.store(0);
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < hw_threads; ++t) pool.emplace_back(worker, std::cref(missed), true);
         for (auto& th : pool) th.join();
+    }
+
+    if (live_cache.valid()) {
+        std::uint32_t live_recovered = 0;
+        std::vector<std::uint8_t> live_buf;
+        for (std::uint32_t p = cfg.text_rva; p + 0x1000 <= cfg.text_end; p += 0x1000) {
+            const double old_ent = calc_entropy(out_bytes.data() + p, 0x1000);
+            if (old_ent <= 7.2) continue;
+            for (const std::uint64_t base_va : {cfg.secret_base, cfg.exe_base}) {
+                if (base_va == 0) continue;
+                if (live_cache.get_page(base_va + p, live_buf)) {
+                    const double live_ent = calc_entropy(live_buf.data(), 0x1000);
+                    if (live_ent < old_ent && live_ent <= 7.2) {
+                        std::memcpy(out_bytes.data() + p, live_buf.data(), 0x1000);
+                        ++live_recovered;
+                        break;
+                    }
+                }
+            }
+        }
+        if (live_recovered > 0) {
+            std::cout << "[+] Pass 3 (live memory sync): recovered " << live_recovered << " pages.\n";
+        }
     }
 
     const std::uint32_t relocs = rebase_pe64(out_bytes, 0x140000000ULL);
