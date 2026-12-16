@@ -447,6 +447,92 @@ struct LiveGlobalInfo {
     std::uint64_t live_obj = 0;
 };
 
+struct LuauLibTable {
+    std::string lib_name;
+    std::uint32_t table_rva = 0;
+    std::vector<std::pair<std::string, std::uint32_t>> funcs;
+};
+
+std::string classify_luau_table(const std::vector<std::pair<std::string, std::uint32_t>>& ents) {
+    auto has = [&](const char* k) {
+        for (const auto& [nm, _] : ents) {
+            if (nm == k) return true;
+        }
+        return false;
+    };
+    if (has("getfenv") && has("rawget")) return "Base";
+    if (has("isfrozen") && has("concat")) return "Table";
+    if (has("gmatch") && has("gsub")) return "String";
+    if (has("isyieldable") && has("yield")) return "Coroutine";
+    if (has("band") && has("bxor")) return "Bit32";
+    if (has("readu8") && has("fromstring")) return "Buffer";
+    if (has("atan2") && has("ldexp")) return "Math";
+    if (has("codepoint") && has("graphemes")) return "Utf8";
+    if (has("traceback") && has("getinfo")) return "Debug";
+    if (has("difftime") && has("clock")) return "Os";
+    if (has("cross") && has("magnitude")) return "Vector";
+    if (has("defer") && has("spawn")) return "Task";
+    return {};
+}
+
+std::vector<LuauLibTable> discover_luau_tables(const std::vector<std::uint8_t>& data,
+                                               std::uint64_t img_base,
+                                               const PeSectionInfo& text_sec,
+                                               const PeSectionInfo& rdata_sec) {
+    std::vector<LuauLibTable> out;
+    const std::uint32_t r_start = rdata_sec.va;
+    const std::uint32_t r_end = std::min<std::uint32_t>(rdata_sec.va + rdata_sec.vsz, static_cast<std::uint32_t>(data.size()));
+    const std::uint32_t t_start = text_sec.va;
+    const std::uint32_t t_end = std::min<std::uint32_t>(text_sec.va + text_sec.vsz, static_cast<std::uint32_t>(data.size()));
+
+    auto read_ident = [&](std::uint64_t va) -> std::string {
+        if (va < img_base + r_start || va >= img_base + r_end) return {};
+        const std::uint32_t rva = static_cast<std::uint32_t>(va - img_base);
+        std::size_t len = 0;
+        while (rva + len < r_end && len < 32) {
+            const char c = static_cast<char>(data[rva + len]);
+            if (c == '\0') break;
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return {};
+            ++len;
+        }
+        if (len < 2 || len >= 32 || rva + len >= r_end || data[rva + len] != '\0') return {};
+        return std::string(reinterpret_cast<const char*>(data.data() + rva), len);
+    };
+
+    std::uint32_t pos = r_start;
+    while (pos + 16 * 4 <= r_end) {
+        std::vector<std::pair<std::string, std::uint32_t>> ents;
+        std::uint32_t cur = pos;
+        while (cur + 16 <= r_end) {
+            std::uint64_t sp = 0, fp = 0;
+            std::memcpy(&sp, data.data() + cur, 8);
+            std::memcpy(&fp, data.data() + cur + 8, 8);
+            std::string nm = read_ident(sp);
+            if (!nm.empty() && fp >= img_base + t_start && fp < img_base + t_end) {
+                ents.emplace_back(std::move(nm), static_cast<std::uint32_t>(fp - img_base));
+                cur += 16;
+            } else {
+                break;
+            }
+        }
+        if (ents.size() >= 4 && cur + 16 <= r_end) {
+            std::uint64_t n1 = 0, n2 = 0;
+            std::memcpy(&n1, data.data() + cur, 8);
+            std::memcpy(&n2, data.data() + cur + 8, 8);
+            if (n1 == 0 && n2 == 0) {
+                std::string lib = classify_luau_table(ents);
+                if (!lib.empty()) {
+                    out.push_back({std::move(lib), pos, std::move(ents)});
+                }
+                pos = cur + 16;
+                continue;
+            }
+        }
+        pos += 8;
+    }
+    return out;
+}
+
 std::vector<LiveGlobalInfo> discover_live_globals(
     const PeSectionInfo& data_sec,
     const std::map<std::string, std::uint32_t>& key_vtables,
@@ -673,6 +759,15 @@ int main(int argc, char** argv) {
         std::cout << "[+] Discovered " << live_globals.size() << " live global pointers in .data.\n";
     }
 
+    // 6. Discover Luau luaL_Reg library function tables
+    auto luau_tables = discover_luau_tables(data, img_base, *text_sec, *rdata_sec);
+    std::size_t total_luau_fns = 0;
+    for (const auto& lt : luau_tables) total_luau_fns += lt.funcs.size();
+    if (total_luau_fns > 0) {
+        std::cout << "[+] Discovered " << total_luau_fns << " Luau library functions across "
+                  << luau_tables.size() << " luaL_Reg tables.\n";
+    }
+
     // Write offsets.hpp
     {
         std::ofstream hpp(hpp_path);
@@ -814,6 +909,25 @@ int main(int argc, char** argv) {
         rfs << "} // namespace Offsets\n";
         std::cout << "[+] Wrote: " << rbx_path.string() << " (" << std::dec << total_props
                   << " offsets across " << prop_offsets.size() << " classes)\n";
+    }
+
+    if (!luau_tables.empty()) {
+        const fs::path luau_path = out_dir / "luau_offsets.hpp";
+        std::ofstream lfs(luau_path);
+        lfs << "#pragma once\n#include <cstdint>\n\n";
+        lfs << "// Auto-generated by offset_dumper.exe (" << total_luau_fns << " Luau C functions)\n\n";
+        lfs << "namespace Offsets {\n    namespace Luau {\n";
+        for (const auto& lt : luau_tables) {
+            lfs << "        namespace " << lt.lib_name << " {\n";
+            lfs << "            inline constexpr std::uint32_t RegTable = 0x" << std::hex << lt.table_rva << ";\n";
+            for (const auto& [fn_name, fn_rva] : lt.funcs) {
+                lfs << "            inline constexpr std::uint32_t " << sanitize_ident(fn_name)
+                    << " = 0x" << fn_rva << ";\n";
+            }
+            lfs << "        } // namespace " << lt.lib_name << "\n";
+        }
+        lfs << "    } // namespace Luau\n} // namespace Offsets\n";
+        std::cout << "[+] Wrote: " << luau_path.string() << " (" << std::dec << total_luau_fns << " Luau functions)\n";
     }
 
     std::cout << "[+] Wrote: " << hpp_path.string() << "\n";
