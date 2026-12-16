@@ -27,6 +27,43 @@ NTSYSAPI NTSTATUS NTAPI ZwProtectVirtualMemory(
     _Inout_ PSIZE_T RegionSize,
     _In_ ULONG NewProtect,
     _Out_ PULONG OldProtect);
+
+typedef enum _KAPC_ENVIRONMENT {
+    OriginalApcEnvironment,
+    AttachedApcEnvironment,
+    CurrentApcEnvironment,
+    InsertApcEnvironment
+} KAPC_ENVIRONMENT;
+
+typedef VOID (NTAPI *PKNORMAL_ROUTINE)(
+    _In_opt_ PVOID NormalContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2);
+
+typedef VOID (NTAPI *PKKERNEL_ROUTINE)(
+    _In_ struct _KAPC* Apc,
+    _Inout_ PKNORMAL_ROUTINE* NormalRoutine,
+    _Inout_ PVOID* NormalContext,
+    _Inout_ PVOID* SystemArgument1,
+    _Inout_ PVOID* SystemArgument2);
+
+typedef VOID (NTAPI *PKRUNDOWN_ROUTINE)(_In_ struct _KAPC* Apc);
+
+NTKERNELAPI VOID NTAPI KeInitializeApc(
+    _Out_ PRKAPC Apc,
+    _In_ PRKTHREAD Thread,
+    _In_ KAPC_ENVIRONMENT Environment,
+    _In_ PKKERNEL_ROUTINE KernelRoutine,
+    _In_opt_ PKRUNDOWN_ROUTINE RundownRoutine,
+    _In_opt_ PKNORMAL_ROUTINE NormalRoutine,
+    _In_ KPROCESSOR_MODE ApcMode,
+    _In_opt_ PVOID NormalContext);
+
+NTKERNELAPI BOOLEAN NTAPI KeInsertQueueApc(
+    _Inout_ PRKAPC Apc,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2,
+    _In_ KPRIORITY Increment);
 }
 
 #ifndef PAGE_EXECUTE_READ
@@ -150,6 +187,55 @@ static NTSTATUS handle_read_mem(const RblxReadMemReq* req, PVOID out_buf, ULONG 
     return st;
 }
 
+static VOID NTAPI apc_kernel_cleanup(
+    PKAPC apc,
+    PKNORMAL_ROUTINE*,
+    PVOID*,
+    PVOID*,
+    PVOID*) {
+    ExFreePoolWithTag(apc, 'xlbR');
+}
+
+static VOID NTAPI apc_rundown_cleanup(PKAPC apc) {
+    ExFreePoolWithTag(apc, 'xlbR');
+}
+
+static NTSTATUS handle_queue_user_apc(const RblxQueueApcReq* req) {
+    if (!req->tid || !req->normal_routine) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PETHREAD ethread = nullptr;
+    NTSTATUS st = PsLookupThreadByThreadId(reinterpret_cast<HANDLE>(req->tid), &ethread);
+    if (!NT_SUCCESS(st) || !ethread) {
+        return st;
+    }
+
+    PKAPC apc = reinterpret_cast<PKAPC>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KAPC), 'xlbR'));
+    if (!apc) {
+        ObDereferenceObject(ethread);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    KeInitializeApc(
+        apc,
+        reinterpret_cast<PRKTHREAD>(ethread),
+        OriginalApcEnvironment,
+        apc_kernel_cleanup,
+        apc_rundown_cleanup,
+        reinterpret_cast<PKNORMAL_ROUTINE>(req->normal_routine),
+        UserMode,
+        reinterpret_cast<PVOID>(req->normal_context));
+
+    BOOLEAN ok = KeInsertQueueApc(apc, nullptr, nullptr, 0);
+    if (!ok) {
+        ExFreePoolWithTag(apc, 'xlbR');
+    }
+
+    ObDereferenceObject(ethread);
+    return ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
 static NTSTATUS handle_ioctl(PDEVICE_OBJECT, PIRP irp) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     const ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
@@ -182,6 +268,13 @@ static NTSTATUS handle_ioctl(PDEVICE_OBJECT, PIRP irp) {
         if (in_len >= sizeof(RblxReadMemReq) && buf) {
             RblxReadMemReq req_copy = *reinterpret_cast<const RblxReadMemReq*>(buf);
             st = handle_read_mem(&req_copy, buf, out_len, &info);
+        } else {
+            st = STATUS_BUFFER_TOO_SMALL;
+        }
+    } else if (code == IOCTL_RBLX_QUEUE_USER_APC) {
+        if (in_len >= sizeof(RblxQueueApcReq) && buf) {
+            RblxQueueApcReq req_copy = *reinterpret_cast<const RblxQueueApcReq*>(buf);
+            st = handle_queue_user_apc(&req_copy);
         } else {
             st = STATUS_BUFFER_TOO_SMALL;
         }

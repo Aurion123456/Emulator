@@ -19,7 +19,8 @@
 
 #define IOCTL_RBLX_PING       CTL_CODE(FILE_DEVICE_RBLX_DUMP, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RBLX_READ_MEM   CTL_CODE(FILE_DEVICE_RBLX_DUMP, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_RBLX_DUMP_PAGE  CTL_CODE(FILE_DEVICE_RBLX_DUMP, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_RBLX_DUMP_PAGE       CTL_CODE(FILE_DEVICE_RBLX_DUMP, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_RBLX_QUEUE_USER_APC  CTL_CODE(FILE_DEVICE_RBLX_DUMP, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #pragma pack(push, 8)
 struct RblxPingOut {
@@ -44,5 +45,11 @@ struct RblxDumpPageResp {
     unsigned int status_tag; // 0 = direct, 1 = unprotected, 2 = failed
     unsigned int bytes_read;
     unsigned char data[4096];
+};
+
+struct RblxQueueApcReq {
+    unsigned long long tid;
+    unsigned long long normal_routine;
+    unsigned long long normal_context;
 };
 #pragma pack(pop)

@@ -110,7 +110,18 @@ extern "C" DWORD WINAPI StubEntry(rbx_fault::PicStubParams* p) {
             pMapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, 0));
 
         if (hdr && hdr->magic == rbx_fault::kShmMagic && hdr->version == rbx_fault::kShmVersion) {
-            hdr->status = static_cast<std::uint32_t>(rbx_fault::DumpStatus::Running);
+            if (_InterlockedCompareExchange(
+                    reinterpret_cast<volatile long*>(&hdr->status),
+                    static_cast<long>(rbx_fault::DumpStatus::Running),
+                    static_cast<long>(rbx_fault::DumpStatus::Pending)) !=
+                static_cast<long>(rbx_fault::DumpStatus::Pending)) {
+                pUnmapViewOfFile(hdr);
+                pCloseHandle(hMap);
+                if (hEvt) pCloseHandle(hEvt);
+                if (hFirst) pRemoveVeh(hFirst);
+                if (hLast) pRemoveVeh(hLast);
+                return 0;
+            }
             hdr->pages_direct = 0;
             hdr->pages_faulted = 0;
             hdr->pages_unprotected = 0;

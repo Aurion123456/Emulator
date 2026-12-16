@@ -521,6 +521,7 @@ static bool dump_via_pic_stub(DWORD pid,
                               std::uint32_t size,
                               const fs::path& stub_dll,
                               bool enable_exec_fault,
+                              bool use_kdrv_apc,
                               DumpStats& stats,
                               std::vector<std::uint8_t>& out_image,
                               std::string& out_err) {
@@ -661,7 +662,43 @@ static bool dump_via_pic_stub(DWORD pid,
     std::reverse(tids.begin(), tids.end());
     const std::size_t max_try = std::min<std::size_t>(tids.size(), 32);
 
-    for (std::size_t ti = 0; ti < max_try && !started; ++ti) {
+    if (use_kdrv_apc) {
+        HandleGuard drv(CreateFileW(
+            RBLX_KDRV_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (drv) {
+            params.use_nt_continue = 0;
+            WriteProcessMemory(proc.handle, reinterpret_cast<LPVOID>(remote_params), &params, sizeof(params), &wr);
+            std::cout << "[*] Queuing kernel user-mode APC across " << tids.size() << " threads..." << std::endl;
+            for (DWORD tid : tids) {
+                RblxQueueApcReq apc_req{};
+                apc_req.tid = tid;
+                apc_req.normal_routine = remote_stub + entry_offset;
+                apc_req.normal_context = remote_params;
+                DWORD ret_b = 0;
+                DeviceIoControl(drv.handle, static_cast<DWORD>(IOCTL_RBLX_QUEUE_USER_APC),
+                                &apc_req, sizeof(apc_req), nullptr, 0, &ret_b, nullptr);
+            }
+            for (int ms = 0; ms < 2000; ms += 25) {
+                if (hdr->status != static_cast<std::uint32_t>(rbx_fault::DumpStatus::Pending)) {
+                    started = true;
+                    break;
+                }
+                Sleep(25);
+            }
+            if (!started) {
+                std::uint64_t flag_val = 0;
+                SIZE_T rd = 0;
+                if (ReadProcessMemory(proc.handle,
+                                      reinterpret_cast<LPCVOID>(remote_params + offsetof(rbx_fault::PicStubParams, probe_fault_flag)),
+                                      &flag_val, sizeof(flag_val), &rd) &&
+                    flag_val == 0x1337) {
+                    entered_stub = true;
+                }
+            }
+        }
+    }
+
+    for (std::size_t ti = 0; ti < max_try && !started && !use_kdrv_apc; ++ti) {
         DWORD tid = tids[ti];
         HandleGuard th(OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid));
         if (!th) continue;
@@ -1264,18 +1301,25 @@ int main(int argc, char* argv[]) {
     std::vector<std::uint8_t> image;
 
     if (use_kdrv) {
-        std::string kdrv_err;
-        if (dump_via_kdrv(*pid, main_mod->base, main_mod->size, stats, image, kdrv_err)) {
-            std::cout << "[+] Kernel driver dump completed.\n";
+        std::string stub_err;
+        if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, true, stats, image, stub_err)) {
+            std::cout << "[+] Kernel-APC PIC page-fault stub completed.\n";
         } else {
-            std::cerr << "[!] Kernel driver unavailable (" << kdrv_err
-                      << "); falling back...\n";
+            std::cerr << "[!] Kernel-APC PIC stub unavailable (" << stub_err
+                      << "); falling back to kernel MmCopyVirtualMemory.\n";
+            std::string kdrv_err;
+            if (dump_via_kdrv(*pid, main_mod->base, main_mod->size, stats, image, kdrv_err)) {
+                std::cout << "[+] Kernel driver dump completed.\n";
+            } else {
+                std::cerr << "[!] Kernel driver unavailable (" << kdrv_err
+                          << "); falling back...\n";
+            }
         }
     }
 
     if (image.empty() && !external_only) {
         std::string stub_err;
-        if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, stats, image, stub_err)) {
+        if (dump_via_pic_stub(*pid, main_mod->base, main_mod->size, stub_dll, true, false, stats, image, stub_err)) {
             std::cout << "[+] In-process PIC page-fault stub completed.\n";
         } else {
             std::cerr << "[!] PIC stub unavailable (" << stub_err << "); trying DLL agent...\n";
