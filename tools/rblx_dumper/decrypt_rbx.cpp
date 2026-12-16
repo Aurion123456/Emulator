@@ -846,10 +846,10 @@ static std::pair<std::uint32_t, std::uint32_t> resolve_lazy_iat(const DecryptCon
     }
     if (lazy_slots.empty()) return {0, 0};
 
-    // Map slot_rva -> call/jmp [slot_rva] site in decrypted .text
+    // Map slot_rva -> call/jmp/mov [slot_rva] site in decrypted .text
     std::unordered_map<std::uint32_t, std::uint32_t> call_sites;
     const std::uint32_t t_limit = std::min<std::uint32_t>(cfg.text_end, static_cast<std::uint32_t>(out_bytes.size()));
-    for (std::uint32_t p = cfg.text_rva; p + 6 <= t_limit; ++p) {
+    for (std::uint32_t p = cfg.text_rva; p + 7 <= t_limit; ++p) {
         if (out_bytes[p] == 0xFF && (out_bytes[p + 1] == 0x15 || out_bytes[p + 1] == 0x25)) {
             std::int32_t disp = 0;
             std::memcpy(&disp, out_bytes.data() + p + 2, 4);
@@ -857,6 +857,15 @@ static std::pair<std::uint32_t, std::uint32_t> resolve_lazy_iat(const DecryptCon
             if (target >= iat_start && target < iat_end) {
                 const std::uint32_t srva = static_cast<std::uint32_t>(target);
                 if (call_sites.find(srva) == call_sites.end()) call_sites[srva] = p;
+            }
+        } else if ((out_bytes[p] == 0x48 || out_bytes[p] == 0x4C) && out_bytes[p + 1] == 0x8B &&
+                   (out_bytes[p + 2] & 0xC7) == 0x05) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, out_bytes.data() + p + 3, 4);
+            const std::int64_t target = static_cast<std::int64_t>(p) + 7 + disp;
+            if (target >= iat_start && target < iat_end) {
+                const std::uint32_t srva = static_cast<std::uint32_t>(target);
+                if (call_sites.find(srva) == call_sites.end()) call_sites[srva] = p + 1;
             }
         }
     }
