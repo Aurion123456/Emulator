@@ -441,6 +441,73 @@ std::map<std::string, std::map<std::string, std::uint32_t>> discover_property_of
     return result;
 }
 
+struct LiveGlobalInfo {
+    std::string name;
+    std::uint32_t data_rva = 0;
+    std::uint64_t live_obj = 0;
+};
+
+std::vector<LiveGlobalInfo> discover_live_globals(
+    const PeSectionInfo& data_sec,
+    const std::map<std::string, std::uint32_t>& key_vtables,
+    std::uint32_t& out_view_matrix_off) {
+    std::vector<LiveGlobalInfo> out;
+    out_view_matrix_off = 0;
+
+    DWORD pid = 0;
+    std::uint64_t live_base = 0;
+    if (!find_roblox_live(pid, live_base)) return out;
+    HANDLE proc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!proc) return out;
+
+    std::unordered_map<std::uint64_t, std::string> target_vts;
+    for (const auto& [cls, vt_rva] : key_vtables) {
+        target_vts.emplace(live_base + vt_rva, cls);
+    }
+
+    std::vector<std::uint8_t> live_data(data_sec.vsz, 0);
+    for (std::uint32_t off = 0; off < data_sec.vsz; off += 0x1000) {
+        const std::uint32_t sz = std::min<std::uint32_t>(0x1000, data_sec.vsz - off);
+        SIZE_T got = 0;
+        ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(live_base + data_sec.va + off), live_data.data() + off, sz, &got);
+    }
+
+    std::unordered_set<std::string> seen;
+    for (std::uint32_t off = 0; off + 8 <= data_sec.vsz; off += 8) {
+        std::uint64_t ptr = 0;
+        std::memcpy(&ptr, live_data.data() + off, 8);
+        if (ptr < 0x10000ULL || ptr > 0x7FFFFFFFFFFFULL) continue;
+        const std::uint64_t vt = read_live_u64(proc, ptr);
+        auto it = target_vts.find(vt);
+        if (it != target_vts.end() && seen.insert(it->second).second) {
+            out.push_back({it->second, data_sec.va + off, ptr});
+            if (it->second == "RBX::Graphics::VisualEngine") {
+                std::vector<std::uint8_t> ve_buf(0x800, 0);
+                SIZE_T got = 0;
+                if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(ptr), ve_buf.data(), ve_buf.size(), &got) && got >= 0x200) {
+                    for (std::uint32_t vo = 0x100; vo + 64 <= got; vo += 4) {
+                        float m[16]{};
+                        std::memcpy(m, ve_buf.data() + vo, 64);
+                        int nonzero = 0;
+                        bool sane = true;
+                        for (int k = 0; k < 16; ++k) {
+                            if (!(m[k] > -10000.0f && m[k] < 10000.0f)) { sane = false; break; }
+                            if (m[k] > 0.001f || m[k] < -0.001f) ++nonzero;
+                        }
+                        if (sane && nonzero >= 6 && (m[15] > 0.99f && m[15] < 1.01f)) {
+                            out_view_matrix_off = vo;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CloseHandle(proc);
+    return out;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -599,6 +666,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 5. Discover live global pointers in .data (VisualEnginePointer, TaskSchedulerPointer, etc.)
+    std::uint32_t ve_vm_off = 0;
+    auto live_globals = discover_live_globals(*data_sec, key_vtables, ve_vm_off);
+    if (!live_globals.empty()) {
+        std::cout << "[+] Discovered " << live_globals.size() << " live global pointers in .data.\n";
+    }
+
     // Write offsets.hpp
     {
         std::ofstream hpp(hpp_path);
@@ -613,6 +687,17 @@ int main(int argc, char** argv) {
             hpp << "        constexpr std::uint32_t " << sanitize_ident(cls) << " = 0x" << rva << ";\n";
         }
         hpp << "    } // namespace VTables\n\n";
+
+        if (!live_globals.empty()) {
+            hpp << "    namespace LiveGlobals {\n";
+            for (const auto& lg : live_globals) {
+                hpp << "        constexpr std::uint32_t " << sanitize_ident(lg.name) << "_Ptr = 0x" << lg.data_rva << ";\n";
+            }
+            if (ve_vm_off != 0) {
+                hpp << "        constexpr std::uint32_t VisualEngine_ViewMatrix = 0x" << ve_vm_off << ";\n";
+            }
+            hpp << "    } // namespace LiveGlobals\n\n";
+        }
 
         hpp << "    namespace Anchors {\n";
         for (const auto& [name, matches] : anchor_results) {
