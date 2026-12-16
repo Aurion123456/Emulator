@@ -1,4 +1,6 @@
 build/
+dump_out/
+tools/rblx_dumper/out/
 
 __pycache__/
 *.pyc
