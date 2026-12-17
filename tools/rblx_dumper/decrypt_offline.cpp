@@ -3164,6 +3164,16 @@ int main(int argc, char* argv[]) {
                 for (std::uint32_t rva : missed) run_kued(kued_rva, rva);
             }
 
+            // Pass 3: sub-page offset retry for any still-encrypted pages
+            for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
+                if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) {
+                    run_kued(kued_rva, rva + 0x100U);
+                }
+                if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) {
+                    run_kued(kued_rva, rva + 0x800U);
+                }
+            }
+
             std::size_t after_enc = 0;
             for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
                 if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) ++after_enc;
@@ -3299,48 +3309,35 @@ int main(int argc, char* argv[]) {
                     }
 
                     std::uint32_t lazy_ok = 0;
-                    int fail_dbg = 0;
                     for (std::size_t li = 0; li < lazy_slots.size(); ++li) {
                         const std::uint32_t slot_rva = lazy_slots[li];
                         std::uint64_t token = 0;
                         std::memcpy(&token, out_bytes.data() + slot_rva, 8);
                         auto cs_it = call_sites.find(slot_rva);
                         const std::uint64_t ret_site = (cs_it != call_sites.end()) ? (kExeBase + cs_it->second + 6) : (kExeBase + text_rva);
-                        st.last_ntcontinue_rip = 0;
-                        uc_mem_write(uc, kStackBase, snap_stack.data(), snap_stack.size());
-                        uc_mem_write(uc, kTebBase, snap_teb.data(), snap_teb.size());
-                        uc_mem_write(uc, kPebBase, snap_peb.data(), snap_peb.size());
-                        for (const auto& rw : snap_dll_rw) {
-                            uc_mem_write(uc, rw.va, rw.data.data(), rw.data.size());
+                        std::uint64_t api_va = 0;
+                        for (int attempt = 0; attempt < 3 && api_va == 0; ++attempt) {
+                            st.last_ntcontinue_rip = 0;
+                            uc_mem_write(uc, kStackBase, snap_stack.data(), snap_stack.size());
+                            uc_mem_write(uc, kTebBase, snap_teb.data(), snap_teb.size());
+                            uc_mem_write(uc, kPebBase, snap_peb.data(), snap_peb.size());
+                            for (const auto& rw : snap_dll_rw) {
+                                uc_mem_write(uc, rw.va, rw.data.data(), rw.data.size());
+                            }
+                            run_kued_va(kued_rva, token, ret_site);
+                            std::uint64_t new_slot = 0, new_rip = 0, reg_rip = 0;
+                            uc_mem_read(uc, kExeBase + slot_rva, &new_slot, 8);
+                            uc_mem_read(uc, ravasp + 0xF8, &new_rip, 8);
+                            uc_reg_read(uc, UC_X86_REG_RIP, &reg_rip);
+                            api_va = is_valid_api(new_slot) ? new_slot
+                                   : is_valid_api(new_rip)  ? new_rip
+                                   : is_valid_api(st.last_ntcontinue_rip) ? st.last_ntcontinue_rip
+                                   : is_valid_api(reg_rip)  ? reg_rip
+                                                            : 0;
                         }
-                        run_kued_va(kued_rva, token, ret_site);
-                        std::uint64_t new_slot = 0, new_rip = 0, reg_rip = 0;
-                        uc_mem_read(uc, kExeBase + slot_rva, &new_slot, 8);
-                        uc_mem_read(uc, ravasp + 0xF8, &new_rip, 8);
-                        uc_reg_read(uc, UC_X86_REG_RIP, &reg_rip);
-                        const std::uint64_t api_va = is_valid_api(new_slot) ? new_slot
-                                                   : is_valid_api(new_rip)  ? new_rip
-                                                   : is_valid_api(st.last_ntcontinue_rip) ? st.last_ntcontinue_rip
-                                                   : is_valid_api(reg_rip)  ? reg_rip
-                                                                            : 0;
                         if (api_va != 0) {
                             std::memcpy(out_bytes.data() + slot_rva, &api_va, 8);
                             ++lazy_ok;
-                        } else if (fail_dbg < 5) {
-                            std::uint64_t r10_v = 0, r14_v = 0, gs_b = 0, peb_c = 0;
-                            uc_reg_read(uc, UC_X86_REG_R10, &r10_v);
-                            uc_reg_read(uc, UC_X86_REG_R14, &r14_v);
-                            uc_reg_read(uc, UC_X86_REG_GS_BASE, &gs_b);
-                            uc_mem_read(uc, kTebBase + 0x60, &peb_c, 8);
-                            std::cout << "[LAZY FAIL] slot=0x" << std::hex << slot_rva
-                                      << " tok=0x" << token
-                                      << " ret=0x" << ret_site
-                                      << " reg_rip=0x" << reg_rip
-                                      << " r10=0x" << r10_v
-                                      << " r14=0x" << r14_v
-                                      << " gs=0x" << gs_b
-                                      << " peb=0x" << peb_c << std::dec << "\n";
-                            ++fail_dbg;
                         }
                     }
                     st.lazy_iat_mode = false;
