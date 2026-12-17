@@ -1128,6 +1128,8 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
             const std::uint64_t rva = base_v - kExeBase;
             if (uc_mem_read(uc, st->secret_base + rva, pg, sizeof(pg)) == UC_ERR_OK) {
                 if (st->out_text && rva >= st->out_text_rva && rva + 0x1000ULL <= st->out_text_end) {
+                    static std::mutex g_out_text_mtx;
+                    std::lock_guard<std::mutex> lk(g_out_text_mtx);
                     std::memcpy(st->out_text->data() + (rva - st->out_text_rva), pg, sizeof(pg));
                 } else {
                     uc_mem_write(uc, base_v, pg, sizeof(pg));
@@ -1634,7 +1636,9 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
             }
         }
         std::string path = read_wstr_ascii(uc, buf, std::min<std::size_t>(len / 2, 260));
-        std::cout << "[ZwOpenSection] path='" << path << "'\n";
+        if (!st->quiet && !st->lazy_iat_mode) {
+            std::cout << "[ZwOpenSection] path='" << path << "'\n";
+        }
         const std::string lp = to_lower(path);
         if (lp.rfind("\\knowndlls\\", 0) == 0) {
             const std::string dll_nm = path.substr(11);
@@ -2010,7 +2014,7 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
     } else if (fn == "NtQueryInformationProcess" || fn == "ZwQueryInformationProcess") {
         std::uint64_t rlen_ptr = 0;
         uc_mem_read(uc, rsp + 0x28, &rlen_ptr, 8);
-        if (g_trace_blocks) {
+        if (g_trace_blocks && !st->quiet && !st->lazy_iat_mode) {
             std::cout << "[ZwQueryInformationProcess] cls=" << std::dec << rdx << " len=" << r9
                       << " rip=0x" << std::hex << rip << std::dec << "\n";
         }
@@ -2749,8 +2753,10 @@ struct OfflineWorker {
     uc_context* snap_ctx = nullptr;
     std::uint64_t snap_heap = 0;
     std::uint64_t snap_virt = 0;
+    std::vector<std::uint8_t> snap_stack;
     DirtyTracker dt{0, 0, {}};
     uc_hook h_dirty = 0;
+    uc_hook h_dirty_teb = 0;
     uc_hook h_stop_exe = 0;
     uc_hook h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h9 = 0, h10 = 0, h11 = 0, h12 = 0;
 };
@@ -2862,27 +2868,32 @@ static bool clone_offline_worker(const EmuState& main_st,
     uc_context_save(uc, w.snap_ctx);
     w.snap_heap = snap_heap;
     w.snap_virt = snap_virt;
+    w.snap_stack.resize(0x18000, 0);
+    uc_mem_read(uc, kStackBase + 0x7C000ULL, w.snap_stack.data(), w.snap_stack.size());
     w.dt = DirtyTracker{kExeBase, kExeBase + exe_size, {}};
-    uc_hook_add(uc, &w.h_dirty, UC_HOOK_MEM_WRITE,
-                reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t, void* ud) {
-                    auto* d = reinterpret_cast<DirtyTracker*>(ud);
-                    const std::uint64_t pg0 = addr & ~0xFFFULL;
-                    const std::uint64_t pg1 = (addr + static_cast<std::uint64_t>(std::max(1, size)) - 1ULL) & ~0xFFFULL;
-                    for (std::uint64_t pg = pg0; pg <= pg1; pg += 0x1000ULL) {
-                        if (pg >= d->exe_lo && pg < d->exe_hi) continue;
-                        if (d->orig_pages.find(pg) == d->orig_pages.end()) {
-                            std::vector<std::uint8_t> buf(0x1000);
-                            if (uc_mem_read(u, pg, buf.data(), 0x1000) == UC_ERR_OK) {
-                                d->orig_pages.emplace(pg, std::move(buf));
-                            }
-                        }
-                    }
-                }),
-                &w.dt, 1, 0);
+    auto dirty_cb = +[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t, void* ud) {
+        auto* d = reinterpret_cast<DirtyTracker*>(ud);
+        const std::uint64_t pg0 = addr & ~0xFFFULL;
+        const std::uint64_t pg1 = (addr + static_cast<std::uint64_t>(std::max(1, size)) - 1ULL) & ~0xFFFULL;
+        for (std::uint64_t pg = pg0; pg <= pg1; pg += 0x1000ULL) {
+            if (pg >= d->exe_lo && pg < d->exe_hi) continue;
+            if (d->orig_pages.find(pg) == d->orig_pages.end()) {
+                std::vector<std::uint8_t> buf(0x1000);
+                if (uc_mem_read(u, pg, buf.data(), 0x1000) == UC_ERR_OK) {
+                    d->orig_pages.emplace(pg, std::move(buf));
+                }
+            }
+        }
+    };
+    uc_hook_add(uc, &w.h_dirty, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(dirty_cb),
+                &w.dt, kDllBase, kDllBase + main_st.dll_image_size - 1);
+    uc_hook_add(uc, &w.h_dirty_teb, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(dirty_cb),
+                &w.dt, kTebBase, kTebBase + 0x2FFFULL);
     return true;
 }
 
 static void destroy_offline_worker(OfflineWorker& w) {
+    if (w.h_dirty_teb) uc_hook_del(w.uc, w.h_dirty_teb);
     if (w.h_dirty) uc_hook_del(w.uc, w.h_dirty);
     if (w.h_stop_exe) uc_hook_del(w.uc, w.h_stop_exe);
     if (w.snap_ctx) uc_context_free(w.snap_ctx);
@@ -2906,7 +2917,11 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
             std::uint32_t q = p;
             while (q < text_end && decrypted_text[q - text_rva] == 0xCC) ++q;
             const std::uint32_t len = q - p;
-            const bool post_ret_pad = (p > text_rva && (q & 15U) == 0 && decrypted_text[p - 1 - text_rva] == 0xC3);
+            const bool post_ret_pad = ((q & 15U) == 0) && (
+                (p > text_rva && decrypted_text[p - 1 - text_rva] == 0xC3) ||
+                (p >= text_rva + 3 && decrypted_text[p - 3 - text_rva] == 0xC2) ||
+                (p >= text_rva + 6 && decrypted_text[p - 6 - text_rva] == 0xFF && decrypted_text[p - 5 - text_rva] == 0x25)
+            );
             if ((len == 2 || len == 3) && !post_ret_pad) runs.push_back({p, 2});
             else if (len == 6) runs.push_back({p, 6});
             else if (len >= 5 && len <= 32) {
@@ -2978,6 +2993,9 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
                 }
                 w.dt.orig_pages.clear();
             }
+            if (!w.snap_stack.empty()) {
+                uc_mem_write(w.uc, kStackBase + 0x7C000ULL, w.snap_stack.data(), w.snap_stack.size());
+            }
             uc_context_restore(w.uc, w.snap_ctx);
             const std::uint64_t teb_b = kTebBase;
             uc_reg_write(w.uc, UC_X86_REG_GS_BASE, &teb_b);
@@ -3003,7 +3021,7 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
             std::uint64_t cur = kDllBase + kued_rva;
             for (int step = 0; step < 16; ++step) {
                 w.st.resume_rip = 0;
-                uc_emu_start(w.uc, cur, kRetStop, 50000ULL, 40000);
+                uc_emu_start(w.uc, cur, kRetStop, 25000ULL, 25000);
                 if (w.st.resume_rip != 0) { cur = w.st.resume_rip; continue; }
                 break;
             }
@@ -3543,13 +3561,94 @@ int main(int argc, char* argv[]) {
                 if (need) clusters.push_back(c);
             }
 
-            std::cout << "[*] Pass 1: decrypting " << clusters.size() << " clusters...\n";
-            for (std::size_t i = 0; i < clusters.size(); ++i) {
-                run_kued(kued_rva, clusters[i]);
-                if ((i + 1) % 256 == 0 || i + 1 == clusters.size()) {
-                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    std::cout << "  [" << (i + 1) << "/" << clusters.size() << "] "
-                              << std::fixed << std::setprecision(1) << sec << "s\n";
+            std::cout << "[*] Pass 1: decrypting " << clusters.size() << " clusters (16 workers)...\n";
+            if (!dt.orig_pages.empty()) {
+                for (const auto& kv : dt.orig_pages) uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
+                dt.orig_pages.clear();
+            }
+            uc_context_restore(uc, snap_ctx);
+            { const std::uint64_t teb_b = kTebBase; uc_reg_write(uc, UC_X86_REG_GS_BASE, &teb_b); }
+            st.heap_ptr = snap_heap;
+            st.virt_ptr = snap_virt;
+            MainSnapshot p1_snap;
+            if (!clusters.empty() && capture_main_snapshot(uc, p1_snap)) {
+                unsigned int n_p1 = std::thread::hardware_concurrency();
+                if (n_p1 == 0) n_p1 = 8;
+                if (n_p1 > 16) n_p1 = 16;
+                std::atomic<std::size_t> next_c{0};
+                std::vector<std::thread> p1_threads;
+                for (unsigned int wi = 0; wi < n_p1; ++wi) {
+                    p1_threads.emplace_back([&]() {
+                        OfflineWorker w;
+                        if (!clone_offline_worker(st, p1_snap, snap_heap, snap_virt, exe_pe.size_of_image, w)) {
+                            destroy_offline_worker(w);
+                            return;
+                        }
+                        w.st.out_text = &decrypted_text;
+                        w.st.out_text_rva = text_rva;
+                        w.st.out_text_end = text_end;
+                        w.st.quiet = true;
+                        std::vector<std::uint8_t> la2(0x4D0, 0);
+                        *reinterpret_cast<std::uint32_t*>(la2.data() + 0x30) = 0x10001F;
+                        *reinterpret_cast<std::uint16_t*>(la2.data() + 0x38) = 0x33;
+                        *reinterpret_cast<std::uint16_t*>(la2.data() + 0x42) = 0x2B;
+                        *reinterpret_cast<std::uint32_t*>(la2.data() + 0x44) = 0x10202;
+                        *reinterpret_cast<std::uint64_t*>(la2.data() + 0x98) = kStackBase + 0x90000ULL;
+                        std::vector<std::uint8_t> la1(0x98, 0);
+                        *reinterpret_cast<std::uint32_t*>(la1.data() + 0x00) = 0xC0000005U;
+                        *reinterpret_cast<std::uint32_t*>(la1.data() + 0x18) = 2;
+                        *reinterpret_cast<std::uint64_t*>(la1.data() + 0x20) = 8;
+                        const std::uint64_t ravasp_w = kStackBase + 0x80000ULL;
+                        const std::uint32_t lstk_hdr[4] = {0xFFFFFB30U, 0x4D0U, 0xFFFFFB30U, 0x4D0U};
+                        while (true) {
+                            const std::size_t idx = next_c.fetch_add(1);
+                            if (idx >= clusters.size()) break;
+                            const std::uint64_t fva = kExeBase + clusters[idx];
+                            if (!w.dt.orig_pages.empty()) {
+                                for (const auto& kv : w.dt.orig_pages) uc_mem_write(w.uc, kv.first, kv.second.data(), 0x1000);
+                                w.dt.orig_pages.clear();
+                            }
+                            if (!w.snap_stack.empty()) {
+                                uc_mem_write(w.uc, kStackBase + 0x7C000ULL, w.snap_stack.data(), w.snap_stack.size());
+                            }
+                            uc_context_restore(w.uc, w.snap_ctx);
+                            const std::uint64_t teb_b = kTebBase;
+                            uc_reg_write(w.uc, UC_X86_REG_GS_BASE, &teb_b);
+                            w.st.heap_ptr = w.snap_heap;
+                            w.st.virt_ptr = w.snap_virt;
+                            *reinterpret_cast<std::uint64_t*>(la2.data() + 0xF8) = fva;
+                            uc_mem_write(w.uc, ravasp_w, la2.data(), la2.size());
+                            uc_mem_write(w.uc, ravasp_w + 0x4D0, lstk_hdr, sizeof(lstk_hdr));
+                            *reinterpret_cast<std::uint64_t*>(la1.data() + 0x10) = fva;
+                            *reinterpret_cast<std::uint64_t*>(la1.data() + 0x28) = fva;
+                            uc_mem_write(w.uc, ravasp_w + 0x4F0, la1.data(), la1.size());
+                            const std::uint64_t frame[5] = {fva, 0x33, 0x10202, kStackBase + 0x90000ULL, 0x2B};
+                            uc_mem_write(w.uc, ravasp_w + 0x4F0 + 0xA0, frame, sizeof(frame));
+                            uc_mem_write(w.uc, ravasp_w - 8, &kRetStop, 8);
+                            const std::uint64_t eflags = 0x202;
+                            uc_reg_write(w.uc, UC_X86_REG_EFLAGS, &eflags);
+                            const std::uint64_t rsp_k = ravasp_w - 8, rcx_k = ravasp_w + 0x4F0, rdx_k = ravasp_w;
+                            uc_reg_write(w.uc, UC_X86_REG_RSP, &rsp_k);
+                            uc_reg_write(w.uc, UC_X86_REG_RCX, &rcx_k);
+                            uc_reg_write(w.uc, UC_X86_REG_RDX, &rdx_k);
+                            std::uint64_t cur = kDllBase + kued_rva;
+                            for (int step = 0; step < 64; ++step) {
+                                w.st.resume_rip = 0;
+                                uc_emu_start(w.uc, cur, kRetStop, 300000000ULL, 2000000);
+                                if (w.st.resume_rip != 0) { cur = w.st.resume_rip; continue; }
+                                break;
+                            }
+                        }
+                        destroy_offline_worker(w);
+                    });
+                }
+                for (auto& t : p1_threads) t.join();
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::cout << "  [" << clusters.size() << "/" << clusters.size() << "] "
+                          << std::fixed << std::setprecision(1) << sec << "s\n";
+            } else {
+                for (std::size_t i = 0; i < clusters.size(); ++i) {
+                    run_kued(kued_rva, clusters[i]);
                 }
             }
 
