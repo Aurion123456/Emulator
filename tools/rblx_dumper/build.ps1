@@ -23,7 +23,8 @@ try {
         $ucLib = Join-Path $ucDir "lib\unicorn.lib"
         $ucDll = Join-Path $ucDir "lib\unicorn.dll"
         $cmd2 = "`"$vcvars`" >nul && " +
-                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$ucInc`" /Foout\ decrypt_rbx.cpp /link `"$ucLib`" /OUT:out\decrypt_rbx.exe"
+                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$ucInc`" /Foout\ decrypt_rbx.cpp /link `"$ucLib`" /OUT:out\decrypt_rbx.exe && " +
+                "cl /nologo /std:c++20 /MD /O2 /W4 /EHsc /I`"$ucInc`" /Foout\ decrypt_offline.cpp /link `"$ucLib`" /OUT:out\decrypt_offline.exe"
         cmd.exe /c $cmd2
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Copy-Item -Force $ucDll (Join-Path $PSScriptRoot "out\unicorn.dll")
