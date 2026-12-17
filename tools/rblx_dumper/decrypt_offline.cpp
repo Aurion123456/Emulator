@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -180,6 +182,13 @@ struct EmuState {
     std::unordered_map<std::uint64_t, std::uint64_t> sec_first_map;
     std::deque<std::vector<std::uint8_t>> owned_sec_bufs;
     std::uint64_t veh_handler = 0;
+    std::uint64_t secret_base = 0;
+    std::uint64_t last_thread_start = 0;
+    std::uint64_t last_thread_arg = 0;
+    bool quiet = false;
+    std::vector<std::uint8_t>* out_text = nullptr;
+    std::uint32_t out_text_rva = 0;
+    std::uint32_t out_text_end = 0;
 };
 
 static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, const char* dll_name);
@@ -874,7 +883,9 @@ static void hook_stub_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*
     }
 }
 
-static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr, int, std::int64_t, void*) {
+static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr, int, std::int64_t, void* ud) {
+    auto* st = reinterpret_cast<EmuState*>(ud);
+    if (st && st->quiet) return false;
     std::uint64_t rip = 0, rsp = 0, ret = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &rip);
     uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
@@ -1034,7 +1045,7 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
     const std::uint32_t ssn = static_cast<std::uint32_t>(rax & 0xFFFU);
     auto it = st->ssn_to_name.find(ssn);
     const std::string fn = (it != st->ssn_to_name.end()) ? it->second : "";
-    if (g_log_after_winsta && fn != "ZwQueryInformationProcess" && fn != "NtQueryInformationProcess" &&
+    if (!st->quiet && g_log_after_winsta && fn != "ZwQueryInformationProcess" && fn != "NtQueryInformationProcess" &&
         fn != "ZwQuerySystemInformation" && fn != "NtQuerySystemInformation" &&
         fn != "ZwQueryVirtualMemory" && fn != "NtQueryVirtualMemory" &&
         fn != "ZwSetInformationProcess" && fn != "NtSetInformationProcess") {
@@ -1058,8 +1069,21 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         std::uint64_t base_v = 0, sz_v = 0;
         if (rdx != 0) uc_mem_read(uc, rdx, &base_v, 8);
         if (r8 != 0) uc_mem_read(uc, r8, &sz_v, 8);
+        if (st->secret_base != 0 && base_v >= kExeBase && base_v + 0x1000ULL <= kExeBase + st->exe_image_size &&
+            sz_v == 0x1000ULL && (r9 == 0x20 || r9 == 0x40)) {
+            std::uint8_t pg[0x1000];
+            const std::uint64_t rva = base_v - kExeBase;
+            if (uc_mem_read(uc, st->secret_base + rva, pg, sizeof(pg)) == UC_ERR_OK) {
+                if (st->out_text && rva >= st->out_text_rva && rva + 0x1000ULL <= st->out_text_end) {
+                    std::memcpy(st->out_text->data() + (rva - st->out_text_rva), pg, sizeof(pg));
+                } else {
+                    uc_mem_write(uc, base_v, pg, sizeof(pg));
+                }
+            }
+        }
         if (r9 == 0x80 || rip == kDllBase + 0xb89453ULL) {
-            std::cout << "[VPROT] base=0x" << std::hex << base_v << " sz=0x" << sz_v << " prot=0x" << r9 << std::dec << "\n";
+            std::cout << "[VPROT] base=0x" << std::hex << base_v << " sz=0x" << sz_v
+                      << " prot=0x" << r9 << " rip=0x" << rip << std::dec << "\n";
         }
         std::uint64_t out_ptr = 0;
         uc_mem_read(uc, rsp + 0x28, &out_ptr, 8);
@@ -1307,6 +1331,10 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         } else {
             auto smit = st->sec_first_map.find(r10);
             if (smit != st->sec_first_map.end() && smit->second != base) {
+                if (base == kExeBase) {
+                    st->secret_base = smit->second;
+                    std::cout << "[+] Detected SecretBase alias = 0x" << std::hex << st->secret_base << std::dec << "\n";
+                }
                 std::vector<std::uint8_t> tmp(static_cast<std::size_t>(map_sz));
                 if (uc_mem_read(uc, smit->second, tmp.data(), tmp.size()) == UC_ERR_OK) {
                     uc_mem_write(uc, base, tmp.data(), tmp.size());
@@ -1338,6 +1366,8 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         uc_mem_read(uc, rsp + 0x38, &flags, 4);
         std::uint64_t h = next_thr++;
         if (r10 != 0) uc_mem_write(uc, r10, &h, 8);
+        st->last_thread_start = start_routine;
+        st->last_thread_arg = arg;
         ret = 0;
         std::cout << "[SYSCALL] " << fn << "(start=0x" << std::hex << start_routine
                   << ", arg=0x" << arg << ", flags=0x" << flags << ") -> h=0x" << h << std::dec << "\n";
@@ -1976,9 +2006,11 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         std::cout << std::dec << "\n";
         ret = 0;
     } else {
-        std::cout << "[SYSCALL] ssn=0x" << std::hex << ssn << " (" << (fn.empty() ? "?" : fn)
-                  << ") raw_eax=0x" << rax << " r10=0x" << r10 << " rdx=0x" << rdx
-                  << " r8=0x" << r8 << " r9=0x" << r9 << " rip=0x" << rip << std::dec << "\n";
+        if (!st->quiet) {
+            std::cout << "[SYSCALL] ssn=0x" << std::hex << ssn << " (" << (fn.empty() ? "?" : fn)
+                      << ") raw_eax=0x" << rax << " r10=0x" << r10 << " rdx=0x" << rdx
+                      << " r8=0x" << r8 << " r9=0x" << r9 << " rip=0x" << rip << std::dec << "\n";
+        }
     }
     uc_reg_write(uc, UC_X86_REG_RAX, &ret);
 }
@@ -2587,6 +2619,7 @@ int main(int argc, char* argv[]) {
     uc_hook_add(uc, &h2, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(hook_unmapped_cb), &st, 1, 0);
     uc_hook_add(uc, &h3, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(hook_kued_write_cb), &st, st.ntdll_kued_va, st.ntdll_kued_va + 15);
+    std::cout << "[*] ntdll_kued_va=0x" << std::hex << st.ntdll_kued_va << " ntdll_sz=0x" << st.ntdll_image_size << std::dec << "\n";
     uc_hook_add(uc, &h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &st, 1, 0, UC_X86_INS_SYSCALL);
 
     std::cout << "[*] Running Hyperion TLS callbacks (" << dll_pe.tls_callbacks_rva.size() << ")...\n";
@@ -2604,6 +2637,266 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[*] Running Client EP (0x" << std::hex << (kExeBase + exe_pe.ep_rva) << std::dec << ")...\n";
     call_emu(uc, st, kExeBase + exe_pe.ep_rva, kExeBase, 0, 0, 0);
+
+    auto calc_entropy = [](const std::uint8_t* p, std::size_t n) -> double {
+        std::size_t counts[256]{};
+        for (std::size_t i = 0; i < n; ++i) ++counts[p[i]];
+        double ent = 0.0;
+        const double inv = 1.0 / static_cast<double>(n);
+        for (std::size_t c : counts) {
+            if (c == 0) continue;
+            const double prob = static_cast<double>(c) * inv;
+            ent -= prob * std::log2(prob);
+        }
+        return ent;
+    };
+
+    if (st.secret_base != 0) {
+        st.quiet = true;
+        // Silence noisy hooks during batch decryption
+        uc_hook_del(uc, h5);
+        uc_hook_del(uc, h7);
+        uc_hook_del(uc, h8);
+        uc_hook_del(uc, h9);
+
+        uc_hook h_stop_exe = 0;
+        uc_hook_add(uc, &h_stop_exe, UC_HOOK_CODE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t, std::uint32_t, void*) {
+                        uc_emu_stop(u);
+                    }),
+                    nullptr, kExeBase, kExeBase + exe_pe.size_of_image - 1);
+
+        const std::uint64_t ravasp = kStackBase + 0x80000ULL;
+        std::vector<std::uint8_t> a2(0x4D0, 0);
+        *reinterpret_cast<std::uint32_t*>(a2.data() + 0x30) = 0x10001F;
+        *reinterpret_cast<std::uint16_t*>(a2.data() + 0x38) = 0x33;
+        *reinterpret_cast<std::uint16_t*>(a2.data() + 0x42) = 0x2B;
+        *reinterpret_cast<std::uint32_t*>(a2.data() + 0x44) = 0x10202;
+        *reinterpret_cast<std::uint64_t*>(a2.data() + 0x98) = kStackBase + 0x90000ULL;
+        const std::uint32_t stk_hdr[4] = {0xFFFFFB30U, 0x4D0U, 0xFFFFFB30U, 0x4D0U};
+        std::vector<std::uint8_t> a1(0x98, 0);
+        *reinterpret_cast<std::uint32_t*>(a1.data() + 0x00) = 0xC0000005U;
+        *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 2;
+        *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = 8;
+
+        uc_context* snap_ctx = nullptr;
+        uc_context_alloc(uc, &snap_ctx);
+        uc_context_save(uc, snap_ctx);
+        const std::uint64_t snap_heap = st.heap_ptr;
+        const std::uint64_t snap_virt = st.virt_ptr;
+
+        struct DirtyTracker {
+            std::uint64_t exe_lo, exe_hi;
+            std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> orig_pages;
+        } dt{kExeBase, kExeBase + exe_pe.size_of_image, {}};
+
+        uc_hook h_dirty = 0;
+        uc_hook_add(uc, &h_dirty, UC_HOOK_MEM_WRITE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t, void* ud) {
+                        auto* d = reinterpret_cast<DirtyTracker*>(ud);
+                        const std::uint64_t pg0 = addr & ~0xFFFULL;
+                        const std::uint64_t pg1 = (addr + static_cast<std::uint64_t>(std::max(1, size)) - 1ULL) & ~0xFFFULL;
+                        for (std::uint64_t pg = pg0; pg <= pg1; pg += 0x1000ULL) {
+                            if (pg >= d->exe_lo && pg < d->exe_hi) continue;
+                            if (d->orig_pages.find(pg) == d->orig_pages.end()) {
+                                std::vector<std::uint8_t> buf(0x1000);
+                                if (uc_mem_read(u, pg, buf.data(), 0x1000) == UC_ERR_OK) {
+                                    d->orig_pages.emplace(pg, std::move(buf));
+                                }
+                            }
+                        }
+                    }),
+                    &dt, 1, 0);
+
+        auto run_kued = [&](std::uint32_t kued_rva, std::uint32_t rva) {
+            if (!dt.orig_pages.empty()) {
+                for (const auto& kv : dt.orig_pages) {
+                    uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
+                }
+                dt.orig_pages.clear();
+            }
+            uc_context_restore(uc, snap_ctx);
+            st.heap_ptr = snap_heap;
+            st.virt_ptr = snap_virt;
+            const std::uint64_t fault_va = kExeBase + rva;
+            *reinterpret_cast<std::uint64_t*>(a2.data() + 0xF8) = fault_va;
+            uc_mem_write(uc, ravasp, a2.data(), a2.size());
+            uc_mem_write(uc, ravasp + 0x4D0, stk_hdr, sizeof(stk_hdr));
+            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fault_va;
+            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = fault_va;
+            uc_mem_write(uc, ravasp + 0x4F0, a1.data(), a1.size());
+            const std::uint64_t frame[5] = {fault_va, 0x33, 0x10202, kStackBase + 0x90000ULL, 0x2B};
+            uc_mem_write(uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
+            uc_mem_write(uc, ravasp - 8, &kRetStop, 8);
+            const std::uint64_t eflags = 0x202;
+            uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
+            const std::uint64_t rsp_k = ravasp - 8;
+            const std::uint64_t rcx_k = ravasp + 0x4F0;
+            const std::uint64_t rdx_k = ravasp;
+            uc_reg_write(uc, UC_X86_REG_RSP, &rsp_k);
+            uc_reg_write(uc, UC_X86_REG_RCX, &rcx_k);
+            uc_reg_write(uc, UC_X86_REG_RDX, &rdx_k);
+            std::uint64_t cur = kDllBase + kued_rva;
+            for (int step = 0; step < 64; ++step) {
+                st.resume_rip = 0;
+                uc_err err = uc_emu_start(uc, cur, kRetStop, 300000000ULL, 2000000);
+                if (st.resume_rip != 0) {
+                    cur = st.resume_rip;
+                    continue;
+                }
+                (void)err;
+                break;
+            }
+        };
+
+        // Locate .text section in RobloxPlayerBeta.exe
+        auto* e_dos = reinterpret_cast<IMAGE_DOS_HEADER*>(raw_exe.data());
+        auto* e_nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(raw_exe.data() + e_dos->e_lfanew);
+        auto* e_sec = IMAGE_FIRST_SECTION(e_nt);
+        std::uint32_t text_rva = 0, text_end = 0, text_raw = 0, text_raw_sz = 0;
+        WORD text_idx = 0;
+        for (WORD i = 0; i < e_nt->FileHeader.NumberOfSections; ++i) {
+            if (std::strncmp(reinterpret_cast<const char*>(e_sec[i].Name), ".text", 5) == 0) {
+                text_rva = e_sec[i].VirtualAddress;
+                text_end = text_rva + ((e_sec[i].Misc.VirtualSize + 0xFFFU) & ~0xFFFU);
+                text_raw = e_sec[i].PointerToRawData;
+                text_raw_sz = e_sec[i].SizeOfRawData;
+                text_idx = i;
+                break;
+            }
+        }
+
+        // Auto-resolve KuedHandler RVA from .byfron __chkstk prologues
+        std::vector<std::uint32_t> kued_cands;
+        if (st.kued_target >= kDllBase && st.kued_target < kDllBase + dll_pe.size_of_image) {
+            kued_cands.push_back(static_cast<std::uint32_t>(st.kued_target - kDllBase));
+        }
+        std::uint32_t byf_va = 0, byf_end = 0;
+        for (WORD i = 0; i < d_nt->FileHeader.NumberOfSections; ++i) {
+            auto* ds = IMAGE_FIRST_SECTION(d_nt);
+            if (std::strncmp(reinterpret_cast<const char*>(ds[i].Name), ".byfron", 7) == 0) {
+                byf_va = ds[i].VirtualAddress;
+                byf_end = byf_va + ds[i].Misc.VirtualSize;
+                break;
+            }
+        }
+        if (byf_va != 0) {
+            for (std::uint32_t pos = byf_va + 10; pos + 3 <= byf_end; ++pos) {
+                if (dll_pe.image[pos] == 0x48 && dll_pe.image[pos + 1] == 0x29 && dll_pe.image[pos + 2] == 0xC4 &&
+                    dll_pe.image[pos - 10] == 0xB8 && dll_pe.image[pos - 5] == 0xE8) {
+                    std::uint32_t fn = pos - 10;
+                    while (fn > byf_va) {
+                        if (fn >= byf_va + 2 && dll_pe.image[fn - 2] == 0x41 &&
+                            dll_pe.image[fn - 1] >= 0x50 && dll_pe.image[fn - 1] <= 0x57) {
+                            fn -= 2;
+                        } else if (dll_pe.image[fn - 1] >= 0x50 && dll_pe.image[fn - 1] <= 0x57) {
+                            fn -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    kued_cands.push_back(fn);
+                }
+            }
+        }
+
+        std::vector<std::uint8_t> decrypted_text(text_end - text_rva, 0);
+        uc_mem_read(uc, kExeBase + text_rva, decrypted_text.data(), decrypted_text.size());
+        st.out_text = &decrypted_text;
+        st.out_text_rva = text_rva;
+        st.out_text_end = text_end;
+
+        std::uint32_t probe_rva = 0;
+        std::size_t before_enc = 0, total_pages = 0;
+        for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
+            ++total_pages;
+            if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) {
+                ++before_enc;
+                if (probe_rva == 0) probe_rva = rva;
+            }
+        }
+
+        std::uint32_t kued_rva = 0;
+        if (probe_rva != 0) {
+            std::uint8_t orig_probe[0x1000]{};
+            std::memcpy(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe));
+            for (std::uint32_t cand : kued_cands) {
+                run_kued(cand, probe_rva);
+                if (std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
+                    kued_rva = cand;
+                    break;
+                }
+            }
+        }
+
+        if (kued_rva == 0) {
+            std::cerr << "[!] Failed to auto-resolve KuedHandler offline.\n";
+        } else {
+            std::cout << "[+] Auto-resolved KuedHandler=0x" << std::hex << kued_rva
+                      << " SecretBase=0x" << st.secret_base << std::dec
+                      << " | Encrypted pages (>7.2): " << before_enc << "/" << total_pages << "\n";
+            const auto t0 = std::chrono::steady_clock::now();
+
+            // Pass 1: 32KB (8-page) cluster decryption
+            std::vector<std::uint32_t> clusters;
+            for (std::uint32_t c = text_rva; c < text_end; c += 0x8000U) {
+                bool need = false;
+                for (std::uint32_t p = c; p < c + 0x8000U && p + 0x1000U <= text_end; p += 0x1000U) {
+                    if (calc_entropy(decrypted_text.data() + (p - text_rva), 0x1000) > 7.2) {
+                        need = true;
+                        break;
+                    }
+                }
+                if (need) clusters.push_back(c);
+            }
+
+            std::cout << "[*] Pass 1: decrypting " << clusters.size() << " clusters...\n";
+            for (std::size_t i = 0; i < clusters.size(); ++i) {
+                run_kued(kued_rva, clusters[i]);
+                if ((i + 1) % 256 == 0 || i + 1 == clusters.size()) {
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::cout << "  [" << (i + 1) << "/" << clusters.size() << "] "
+                              << std::fixed << std::setprecision(1) << sec << "s\n";
+                }
+            }
+
+            // Pass 2: isolated retry on any remaining high-entropy pages
+            std::vector<std::uint32_t> missed;
+            for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
+                if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) missed.push_back(rva);
+            }
+            if (!missed.empty()) {
+                std::cout << "[*] Pass 2: retrying " << missed.size() << " remaining pages...\n";
+                for (std::uint32_t rva : missed) run_kued(kued_rva, rva);
+            }
+
+            std::size_t after_enc = 0;
+            for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
+                if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) ++after_enc;
+            }
+
+            const std::uint32_t cp_sz = std::min<std::uint32_t>(text_raw_sz, text_end - text_rva);
+            if (text_raw + cp_sz <= raw_exe.size()) {
+                std::memcpy(raw_exe.data() + text_raw, decrypted_text.data(), cp_sz);
+                e_sec[text_idx].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+            }
+
+            const fs::path out_pe = (argc > 2) ? fs::path(argv[2]) : (raw_dir.parent_path() / "RobloxPlayerBeta.exe.offline_decrypted.exe");
+            {
+                std::ofstream ofs(out_pe, std::ios::binary);
+                ofs.write(reinterpret_cast<const char*>(raw_exe.data()), static_cast<std::streamsize>(raw_exe.size()));
+            }
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "[+] Finished in " << std::fixed << std::setprecision(1) << elapsed
+                      << "s | Encrypted > 7.2: before=" << before_enc << "/" << total_pages
+                      << ", after=" << after_enc << "/" << total_pages
+                      << "\n[+] Written: " << out_pe.string() << "\n";
+        }
+
+        uc_hook_del(uc, h_dirty);
+        uc_hook_del(uc, h_stop_exe);
+        uc_context_free(snap_ctx);
+    }
 
     std::cout << "[*] Stub calls: " << st.stub_calls << " | KuedTarget: 0x" << std::hex << st.kued_target << std::dec << "\n";
     uc_close(uc);
