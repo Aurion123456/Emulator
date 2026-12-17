@@ -178,6 +178,12 @@ struct EmuState {
     std::uint64_t dll_file_size = 0;
     std::uint64_t exe_image_size = 0;
     std::uint64_t dll_image_size = 0;
+    std::uint32_t dll_int3_seh_dst = 0;
+    std::uint32_t dll_ss_int3_dst = 0;
+    std::uint32_t dll_int1_src = 0;
+    std::uint32_t dll_int1_dst = 0;
+    std::uint32_t dll_b85_r10_rva = 0;
+    std::uint32_t dll_b85_r11_rva = 0;
     const std::vector<std::uint8_t>* exe_bytes = nullptr;
     const std::vector<std::uint8_t>* dll_bytes = nullptr;
     std::unordered_map<std::uint64_t, std::uint64_t> file_sizes;
@@ -198,6 +204,25 @@ struct EmuState {
     std::uint32_t out_text_end = 0;
     std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> va_to_export;
 };
+
+static std::uint32_t find_aob_rva(const std::vector<std::uint8_t>& img, std::initializer_list<int> pat) {
+    const std::size_t n = pat.size();
+    if (n == 0 || img.size() < n) return 0;
+    const int* p = pat.begin();
+    const std::size_t limit = img.size() - n;
+    for (std::size_t i = 0; i <= limit; ++i) {
+        if (p[0] >= 0 && img[i] != static_cast<std::uint8_t>(p[0])) continue;
+        bool ok = true;
+        for (std::size_t j = 1; j < n; ++j) {
+            if (p[j] >= 0 && img[i + j] != static_cast<std::uint8_t>(p[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return static_cast<std::uint32_t>(i);
+    }
+    return 0;
+}
 
 static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, const char* dll_name);
 
@@ -986,47 +1011,60 @@ static void hook_intr_cb(uc_engine* uc, std::uint32_t intno, void* ud) {
     uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
     uc_reg_read(uc, UC_X86_REG_R10, &r10);
     uc_reg_read(uc, UC_X86_REG_CS, &cs);
-    if (intno == 13 && rip == kDllBase + 0x24ae60ULL && r10 >= kDllBase && r10 < kDllBase + 0x2000000ULL) {
-        std::uint64_t zero = 0;
-        uc_reg_write(uc, UC_X86_REG_R12, &zero);
-        st->resume_rip = r10;
-        std::cout << "[HG-SEH] resume=0x" << std::hex << r10 << std::dec << "\n";
-        uc_emu_stop(uc);
-        return;
-    }
-    if (intno == 8 && rip == kDllBase + 0x24aea1ULL) {
-        std::uint64_t ef = 0;
-        uc_reg_read(uc, UC_X86_REG_EFLAGS, &ef);
-        ef &= ~0x100ULL; // clear TF
-        uc_reg_write(uc, UC_X86_REG_EFLAGS, &ef);
-        hook_cpuid_cb(uc, nullptr);
-        st->resume_rip = kDllBase + 0x24aea5ULL;
-        std::cout << "[SS-CPUID] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
-        uc_emu_stop(uc);
-        return;
-    }
-    if (intno == 3 && rip == kDllBase + 0xba55e8ULL) {
-        std::uint64_t new_rsp = rsp + 16;
-        std::uint64_t ex_code = 0x80000003ULL; // EXCEPTION_BREAKPOINT
-        uc_reg_write(uc, UC_X86_REG_RSP, &new_rsp);
-        uc_reg_write(uc, UC_X86_REG_RAX, &ex_code);
-        st->resume_rip = kDllBase + 0xc13e7fULL;
-        if (!st->lazy_iat_mode) {
-            std::cout << "[INT3-SEH] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
+    const std::uint64_t dll_end = kDllBase + (st->dll_image_size ? st->dll_image_size : 0x2000000ULL);
+    if (intno == 13 && rip >= kDllBase && rip < dll_end && r10 >= kDllBase && r10 < dll_end) {
+        std::uint8_t op3[3]{};
+        if (uc_mem_read(uc, rip, op3, 3) == UC_ERR_OK && op3[0] == 0x67 && op3[1] == 0xFF && op3[2] == 0x2A) {
+            std::uint64_t zero = 0;
+            uc_reg_write(uc, UC_X86_REG_R12, &zero);
+            st->resume_rip = r10;
+            std::cout << "[HG-SEH] resume=0x" << std::hex << r10 << std::dec << "\n";
+            uc_emu_stop(uc);
+            return;
         }
-        uc_emu_stop(uc);
-        return;
     }
-    if ((intno == 8 || intno == 3) && rip == kDllBase + 0xbaac80ULL) {
-        std::uint64_t new_rsp = rsp + 8;
-        std::uint64_t ex_code = 0x80000003ULL; // EXCEPTION_BREAKPOINT
-        uc_reg_write(uc, UC_X86_REG_RSP, &new_rsp);
-        uc_reg_write(uc, UC_X86_REG_RAX, &ex_code);
-        st->resume_rip = kDllBase + 0x8ce642ULL;
-        g_trace_blocks = true;
-        std::cout << "[SS-INT3-SEH] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
-        uc_emu_stop(uc);
-        return;
+    if (intno == 8 && rip >= kDllBase && rip < dll_end) {
+        std::uint8_t op4[4]{};
+        if (uc_mem_read(uc, rip, op4, 4) == UC_ERR_OK && op4[0] == 0x8E && op4[2] == 0x0F && op4[3] == 0xA2) {
+            std::uint64_t ef = 0;
+            uc_reg_read(uc, UC_X86_REG_EFLAGS, &ef);
+            ef &= ~0x100ULL; // clear TF
+            uc_reg_write(uc, UC_X86_REG_EFLAGS, &ef);
+            hook_cpuid_cb(uc, nullptr);
+            st->resume_rip = rip + 4ULL;
+            std::cout << "[SS-CPUID] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
+            uc_emu_stop(uc);
+            return;
+        }
+    }
+    if ((intno == 3 || intno == 8) && rip > kDllBase && rip < dll_end) {
+        std::uint8_t op4[4]{};
+        if (uc_mem_read(uc, rip - 1ULL, op4, 4) == UC_ERR_OK) {
+            if (intno == 3 && st->dll_int3_seh_dst != 0 &&
+                op4[0] == 0xCC && op4[1] == 0x90 && op4[2] == 0x58 && op4[3] == 0xC3) {
+                std::uint64_t new_rsp = rsp + 16;
+                std::uint64_t ex_code = 0x80000003ULL; // EXCEPTION_BREAKPOINT
+                uc_reg_write(uc, UC_X86_REG_RSP, &new_rsp);
+                uc_reg_write(uc, UC_X86_REG_RAX, &ex_code);
+                st->resume_rip = kDllBase + st->dll_int3_seh_dst;
+                if (!st->lazy_iat_mode) {
+                    std::cout << "[INT3-SEH] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
+                }
+                uc_emu_stop(uc);
+                return;
+            }
+            if (st->dll_ss_int3_dst != 0 && op4[1] == 0x8E && op4[2] == 0x15) {
+                std::uint64_t new_rsp = rsp + 8;
+                std::uint64_t ex_code = 0x80000003ULL; // EXCEPTION_BREAKPOINT
+                uc_reg_write(uc, UC_X86_REG_RSP, &new_rsp);
+                uc_reg_write(uc, UC_X86_REG_RAX, &ex_code);
+                st->resume_rip = kDllBase + st->dll_ss_int3_dst;
+                g_trace_blocks = true;
+                std::cout << "[SS-INT3-SEH] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
+                uc_emu_stop(uc);
+                return;
+            }
+        }
     }
     if (st->dispatch_exe_int3 && intno == 3 && rip >= kExeBase && rip < kExeBase + st->exe_image_size && st->kued_rva != 0) {
         const std::uint64_t fault_va = rip - 1ULL;
@@ -1072,11 +1110,10 @@ static void hook_intr_cb(uc_engine* uc, std::uint32_t intno, void* ud) {
     }
     std::uint8_t b[16]{};
     if (rdx >= 0x10000) uc_mem_read(uc, rdx, b, 16);
-    std::uint64_t ret_ip = 0, ss_val = 0;
+    std::uint64_t ret_ip = 0;
     uc_mem_read(uc, rsp, &ret_ip, 8);
-    uc_mem_read(uc, kDllBase + 0x1140184ULL, &ss_val, 2);
     std::cout << "[INTR] intno=" << std::dec << intno << " cs=0x" << std::hex << cs << " rip=0x" << rip
-              << " ret=dll+0x" << (ret_ip - kDllBase) << " ss_mem=0x" << ss_val
+              << " ret=dll+0x" << (ret_ip - kDllBase)
               << " r10=0x" << r10 << " rdx=0x" << rdx << " rsp=0x" << rsp << "\n" << std::dec;
     if (intno == 41) {
         std::cout << "[!] __fastfail (int 0x29) at 0x" << std::hex << rip << std::dec << ", stopping.\n";
@@ -1136,7 +1173,7 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
                 }
             }
         }
-        if (r9 == 0x80 || rip == kDllBase + 0xb89453ULL) {
+        if (r9 == 0x80) {
             std::cout << "[VPROT] base=0x" << std::hex << base_v << " sz=0x" << sz_v
                       << " prot=0x" << r9 << " rip=0x" << rip << std::dec << "\n";
         }
@@ -1821,10 +1858,6 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         std::uint64_t len = 0, retlen_ptr = 0;
         uc_mem_read(uc, rsp + 0x28, &len, 8);
         uc_mem_read(uc, rsp + 0x30, &retlen_ptr, 8);
-        if (rip >= kDllBase + 0x6aa000ULL && rip < kDllBase + 0x6d0000ULL) {
-            std::cout << "[ZwQVM@6aa] cls=" << std::dec << r8 << " base=0x" << std::hex << rdx
-                      << " len=0x" << len << " rip=0x" << rip << std::dec << "\n";
-        }
         if (r8 == 0 && r9 != 0 && len >= 48) {
             struct Mbi {
                 std::uint64_t BaseAddress;
@@ -2482,7 +2515,7 @@ static bool call_emu(uc_engine* uc, EmuState& st, std::uint64_t target, std::uin
                     uc_reg_read(uc, UC_X86_REG_EFLAGS, &ef);
                     ef &= ~0x100ULL;
                     uc_reg_write(uc, UC_X86_REG_EFLAGS, &ef);
-                    if (cur_rip == kDllBase + 0x1855e6ULL) {
+                    if (st.dll_int1_src != 0 && st.dll_int1_dst != 0 && cur_rip == kDllBase + st.dll_int1_src) {
                         std::uint64_t rsp_v = 0, rbp_v = 0;
                         uc_reg_read(uc, UC_X86_REG_RSP, &rsp_v);
                         uc_reg_read(uc, UC_X86_REG_RBP, &rbp_v);
@@ -2492,7 +2525,7 @@ static bool call_emu(uc_engine* uc, EmuState& st, std::uint64_t target, std::uin
                         std::uint64_t ex = 0x80000004ULL;
                         uc_reg_write(uc, UC_X86_REG_RSP, &rsp_v);
                         uc_reg_write(uc, UC_X86_REG_RAX, &ex);
-                        cur = kDllBase + 0x936d66ULL;
+                        cur = kDllBase + st.dll_int1_dst;
                         std::cout << "[INT1-SEH] rip=0x" << std::hex << cur_rip << " -> resume=0x" << cur << std::dec << "\n";
                     } else {
                         std::cout << "[INT1] rip=0x" << std::hex << cur_rip << std::dec << "\n";
@@ -2835,15 +2868,16 @@ static bool clone_offline_worker(const EmuState& main_st,
     uc_reg_write(uc, UC_X86_REG_GDTR, &snap.gdtr);
     uc_reg_write(uc, UC_X86_REG_GS_BASE, &snap.gs_base);
 
-    auto b85_chk = +[](uc_engine* u, std::uint64_t addr, std::uint32_t, void*) {
-        if (addr == kDllBase + 0xb85b60ULL) {
+    auto b85_chk = +[](uc_engine* u, std::uint64_t addr, std::uint32_t, void* ud) {
+        const auto* stp = reinterpret_cast<const EmuState*>(ud);
+        if (stp->dll_b85_r11_rva != 0 && addr == kDllBase + stp->dll_b85_r11_rva) {
             std::uint64_t r11 = 0;
             uc_reg_read(u, UC_X86_REG_R11, &r11);
             if ((r11 & 0xFFULL) != 0) {
                 std::uint64_t zero = 0;
                 uc_reg_write(u, UC_X86_REG_R11, &zero);
             }
-        } else if (addr == kDllBase + 0x99eb3eULL) {
+        } else if (stp->dll_b85_r10_rva != 0 && addr == kDllBase + stp->dll_b85_r10_rva) {
             std::uint64_t r10 = 0;
             uc_reg_read(u, UC_X86_REG_R10, &r10);
             if ((r10 & 0xFFULL) != 0) {
@@ -2852,8 +2886,14 @@ static bool clone_offline_worker(const EmuState& main_st,
             }
         }
     };
-    uc_hook_add(uc, &w.h11, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), nullptr, kDllBase + 0x99eb3eULL, kDllBase + 0x99eb3eULL);
-    uc_hook_add(uc, &w.h12, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), nullptr, kDllBase + 0xb85b60ULL, kDllBase + 0xb85b60ULL);
+    if (w.st.dll_b85_r10_rva != 0) {
+        uc_hook_add(uc, &w.h11, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), &w.st,
+                    kDllBase + w.st.dll_b85_r10_rva, kDllBase + w.st.dll_b85_r10_rva);
+    }
+    if (w.st.dll_b85_r11_rva != 0) {
+        uc_hook_add(uc, &w.h12, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), &w.st,
+                    kDllBase + w.st.dll_b85_r11_rva, kDllBase + w.st.dll_b85_r11_rva);
+    }
     uc_hook_add(uc, &w.h1, UC_HOOK_CODE, reinterpret_cast<void*>(hook_stub_cb), &w.st, kStubBase, kStubBase + 0x1FFFFF);
     uc_hook_add(uc, &w.h10, UC_HOOK_CODE, reinterpret_cast<void*>(hook_stub_cb), &w.st, kNtdllBase, 0x7FF910000000ULL);
     uc_hook_add(uc, &w.h6, UC_HOOK_INTR, reinterpret_cast<void*>(hook_intr_cb), &w.st, 1, 0);
@@ -3170,6 +3210,19 @@ int main(int argc, char* argv[]) {
     st.dll_image_size = dll_pe.size_of_image;
     st.exe_bytes = &raw_exe;
     st.dll_bytes = &raw_dll;
+    st.dll_int3_seh_dst = find_aob_rva(dll_pe.image, {0xC7, 0x45, 0x04, -1, -1, -1, -1, 0x44, 0x8B, 0x5D, 0x04, 0xC6, 0x45, 0x03, 0x00, 0xEB});
+    st.dll_ss_int3_dst = find_aob_rva(dll_pe.image, {0xC7, 0x45, 0x04, -1, -1, -1, -1, 0x44, 0x8B, 0x55, 0x04, 0x45, 0x85, 0xD2, 0x78, 0x03});
+    {
+        const std::uint32_t hit = find_aob_rva(dll_pe.image, {0x8B, 0x54, 0x24, 0x04, 0xF6, 0xC2, 0x01, 0x0F, 0x85, -1, -1, -1, -1, 0xF1});
+        if (hit != 0) st.dll_int1_src = hit + 13;
+    }
+    st.dll_int1_dst = find_aob_rva(dll_pe.image, {0xC7, 0x45, 0xF8, -1, -1, -1, -1, 0x44, 0x8B, 0x55, 0xF8, 0xE9});
+    st.dll_b85_r10_rva = find_aob_rva(dll_pe.image, {0x45, 0x84, 0xD2, 0x74, -1, 0x9C, 0x48, 0x81, 0x24, 0x24, 0xFF, 0xFE, 0xFF, 0xFF, 0x9D});
+    st.dll_b85_r11_rva = find_aob_rva(dll_pe.image, {0x45, 0x84, 0xDB, 0x66, 0x0F, 0x6F, 0x85});
+    std::cout << "[*] Hyperion AOBs: int3_dst=0x" << std::hex << st.dll_int3_seh_dst
+              << " ss_dst=0x" << st.dll_ss_int3_dst
+              << " int1=0x" << st.dll_int1_src << "->0x" << st.dll_int1_dst
+              << " b85=(0x" << st.dll_b85_r10_rva << ",0x" << st.dll_b85_r11_rva << ")" << std::dec << "\n";
     if (uc_open(UC_ARCH_X86, UC_MODE_64, &st.uc) != UC_ERR_OK) return 1;
     uc_engine* uc = st.uc;
 
@@ -3292,16 +3345,17 @@ int main(int argc, char* argv[]) {
     resolve_pe_imports(uc, st, kDllBase, dll_pe.image);
     resolve_pe_imports(uc, st, kExeBase, exe_pe.image);
 
-    uc_hook h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h9 = 0, h10 = 0, h11 = 0, h12 = 0;
-    auto b85_chk = +[](uc_engine* u, std::uint64_t addr, std::uint32_t, void*) {
-        if (addr == kDllBase + 0xb85b60ULL) {
+    uc_hook h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h10 = 0, h11 = 0, h12 = 0;
+    auto b85_chk = +[](uc_engine* u, std::uint64_t addr, std::uint32_t, void* ud) {
+        const auto* stp = reinterpret_cast<const EmuState*>(ud);
+        if (stp->dll_b85_r11_rva != 0 && addr == kDllBase + stp->dll_b85_r11_rva) {
             std::uint64_t r11 = 0;
             uc_reg_read(u, UC_X86_REG_R11, &r11);
             if ((r11 & 0xFFULL) != 0) {
                 std::uint64_t zero = 0;
                 uc_reg_write(u, UC_X86_REG_R11, &zero);
             }
-        } else if (addr == kDllBase + 0x99eb3eULL) {
+        } else if (stp->dll_b85_r10_rva != 0 && addr == kDllBase + stp->dll_b85_r10_rva) {
             std::uint64_t r10 = 0;
             uc_reg_read(u, UC_X86_REG_R10, &r10);
             if ((r10 & 0xFFULL) != 0) {
@@ -3310,11 +3364,16 @@ int main(int argc, char* argv[]) {
             }
         }
     };
-    uc_hook_add(uc, &h11, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), nullptr, kDllBase + 0x99eb3eULL, kDllBase + 0x99eb3eULL);
-    uc_hook_add(uc, &h12, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), nullptr, kDllBase + 0xb85b60ULL, kDllBase + 0xb85b60ULL);
+    if (st.dll_b85_r10_rva != 0) {
+        uc_hook_add(uc, &h11, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), &st,
+                    kDllBase + st.dll_b85_r10_rva, kDllBase + st.dll_b85_r10_rva);
+    }
+    if (st.dll_b85_r11_rva != 0) {
+        uc_hook_add(uc, &h12, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), &st,
+                    kDllBase + st.dll_b85_r11_rva, kDllBase + st.dll_b85_r11_rva);
+    }
     uc_hook_add(uc, &h1, UC_HOOK_CODE, reinterpret_cast<void*>(hook_stub_cb), &st, kStubBase, kStubBase + 0x1FFFFF);
     uc_hook_add(uc, &h10, UC_HOOK_CODE, reinterpret_cast<void*>(hook_stub_cb), &st, kNtdllBase, 0x7FF910000000ULL);
-    uc_hook_add(uc, &h9, UC_HOOK_CODE, reinterpret_cast<void*>(hook_mask_watch_cb), &st, kDllBase + 0xa95a00ULL, kDllBase + 0xaa0000ULL);
     uc_hook_add(uc, &h5, UC_HOOK_BLOCK, reinterpret_cast<void*>(hook_trace_cb), &st, kDllBase, kDllBase + dll_pe.size_of_image);
     uc_hook_add(uc, &h6, UC_HOOK_INTR, reinterpret_cast<void*>(hook_intr_cb), &st, 1, 0);
     uc_hook_add(uc, &h7, UC_HOOK_INSN, reinterpret_cast<void*>(hook_rdtsc_cb), &st, 1, 0, UC_X86_INS_RDTSC);
@@ -3360,7 +3419,6 @@ int main(int argc, char* argv[]) {
         uc_hook_del(uc, h5);
         uc_hook_del(uc, h7);
         uc_hook_del(uc, h8);
-        uc_hook_del(uc, h9);
 
         uc_hook h_stop_exe = 0;
         uc_hook_add(uc, &h_stop_exe, UC_HOOK_CODE,
