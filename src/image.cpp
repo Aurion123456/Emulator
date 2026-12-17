@@ -303,7 +303,7 @@ bool lua(uint8_t* base) {
 
 bool proxy(uint8_t* base) {
     if (!base) return false;
-    if (profile::PROXY_RVA == 0) return true;
+    if constexpr (profile::PROXY_RVA == 0) return true;
     uint8_t* at = base + profile::PROXY_RVA;
     if (*at > 1) return false;
     uint8_t zero = 0;

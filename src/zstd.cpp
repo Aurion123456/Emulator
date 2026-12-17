@@ -291,8 +291,8 @@ struct HuffTable {
         }
         if (current != (1u << max_bits)) return false;
 
-        syms.resize(1u << max_bits);
-        lens.resize(1u << max_bits);
+        syms.resize(size_t{1} << max_bits);
+        lens.resize(size_t{1} << max_bits);
         for (uint32_t s = 0; s < num_syms; ++s) {
             uint32_t len = num_bits[s];
             if (len == 0) continue;

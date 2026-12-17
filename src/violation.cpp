@@ -162,7 +162,6 @@ DWORD WINAPI fixer_thread(LPVOID) {
         tick();
         Sleep(250);
     }
-    return 0;
 }
 
 } // namespace
@@ -183,7 +182,7 @@ bool scan_job_range(uint64_t begin, uint64_t end, uintptr_t& ctx_out) {
 }
 
 bool from_heartbeat_job(uintptr_t base, uintptr_t& ctx_out) {
-    if (profile::RAW_TASKSCHEDULER == 0) return false;
+    if constexpr (profile::RAW_TASKSCHEDULER == 0) return false;
     uint64_t v0 = 0, v1 = 0;
     if (read_u64(base + profile::RAW_TASKSCHEDULER, v0) &&
         read_u64(base + profile::RAW_TASKSCHEDULER + JOB_END_DELTA, v1) && scan_job_range(v0, v1, ctx_out)) {
