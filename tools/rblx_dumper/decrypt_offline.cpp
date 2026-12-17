@@ -4,6 +4,7 @@
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -15,7 +16,9 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -252,10 +255,10 @@ static std::uint64_t emu_alloc(EmuState& st, std::uint64_t size, bool page_align
     return addr;
 }
 
-static bool g_log_after_winsta = false;
-static bool g_trace_blocks = false;
-static std::uint64_t g_ring[64]{};
-static std::size_t g_ring_pos = 0;
+static thread_local bool g_log_after_winsta = false;
+static thread_local bool g_trace_blocks = false;
+static thread_local std::uint64_t g_ring[64]{};
+static thread_local std::size_t g_ring_pos = 0;
 
 static void hook_trace_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*) {
     if (g_trace_blocks && addr >= kDllBase && addr < kDllBase + 0x2000000ULL) {
@@ -705,7 +708,7 @@ static void hook_stub_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*
         if (rdx != 0) uc_mem_write(uc, rdx, &mod_base, 8);
         if (mod_base != 0) {
             // Return a valid dummy RUNTIME_FUNCTION inside mod_base (.rdata / scratch)
-            static std::unordered_map<std::uint64_t, std::uint64_t> rf_cache;
+            static thread_local std::unordered_map<std::uint64_t, std::uint64_t> rf_cache;
             std::uint64_t& rf_va = rf_cache[mod_base];
             if (rf_va == 0) {
                 rf_va = emu_alloc(*st, 32, false);
@@ -2073,6 +2076,11 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         }
         ret = 0;
     } else if (fn == "NtRaiseHardError" || fn == "ZwRaiseHardError") {
+        if (st->lazy_iat_mode) {
+            st->resume_rip = 0;
+            uc_emu_stop(uc);
+            return;
+        }
         std::uint64_t rbp = 0;
         std::uint32_t mask = 0;
         uc_reg_read(uc, UC_X86_REG_RBP, &rbp);
@@ -2516,8 +2524,10 @@ static bool call_emu(uc_engine* uc, EmuState& st, std::uint64_t target, std::uin
     std::uint64_t rip = 0, rax = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &rip);
     uc_reg_read(uc, UC_X86_REG_RAX, &rax);
-    std::cout << "[CALL] target=0x" << std::hex << target << " err=" << std::dec << err
-              << " (" << uc_strerror(err) << ") end_rip=0x" << std::hex << rip << " rax=0x" << rax << std::dec << "\n";
+    if (!st.quiet) {
+        std::cout << "[CALL] target=0x" << std::hex << target << " err=" << std::dec << err
+                  << " (" << uc_strerror(err) << ") end_rip=0x" << std::hex << rip << " rax=0x" << rax << std::dec << "\n";
+    }
     return err == UC_ERR_OK && rip == kRetStop;
 }
 
@@ -2724,6 +2734,387 @@ static std::uint32_t rebuild_idata_from_map(
 
     out_dll_blocks = static_cast<std::uint32_t>(blocks.size());
     return total;
+}
+
+struct DirtyTracker {
+    std::uint64_t exe_lo, exe_hi;
+    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> orig_pages;
+};
+
+struct OfflineWorker {
+    EmuState st{};
+    uc_engine* uc = nullptr;
+    uc_context* snap_ctx = nullptr;
+    std::uint64_t snap_heap = 0;
+    std::uint64_t snap_virt = 0;
+    DirtyTracker dt{0, 0, {}};
+    uc_hook h_dirty = 0;
+    uc_hook h_stop_exe = 0;
+    uc_hook h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h9 = 0, h10 = 0, h11 = 0, h12 = 0;
+};
+
+struct ClonedRegion {
+    std::uint64_t begin = 0;
+    std::uint64_t size = 0;
+    std::uint32_t perms = 0;
+    std::vector<std::uint8_t> data;
+};
+
+struct MainSnapshot {
+    std::vector<ClonedRegion> regions;
+    std::uint64_t regs[18]{}; // RAX..R15, RIP, EFLAGS
+    std::uint16_t segs[4]{};  // CS, SS, DS, ES
+    uc_x86_mmr gdtr{};
+    std::uint64_t gs_base = 0;
+};
+
+static bool capture_main_snapshot(uc_engine* uc, MainSnapshot& out) {
+    uc_mem_region* regs_arr = nullptr;
+    std::uint32_t count = 0;
+    if (uc_mem_regions(uc, &regs_arr, &count) != UC_ERR_OK) return false;
+    out.regions.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ClonedRegion cr;
+        cr.begin = regs_arr[i].begin;
+        cr.size = regs_arr[i].end - regs_arr[i].begin + 1ULL;
+        cr.perms = regs_arr[i].perms;
+        cr.data.resize(static_cast<std::size_t>(cr.size));
+        if (uc_mem_read(uc, cr.begin, cr.data.data(), cr.data.size()) == UC_ERR_OK) {
+            out.regions.push_back(std::move(cr));
+        }
+    }
+    uc_free(regs_arr);
+    const int r_ids[18] = {
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+        UC_X86_REG_RIP, UC_X86_REG_EFLAGS
+    };
+    for (int i = 0; i < 18; ++i) uc_reg_read(uc, r_ids[i], &out.regs[i]);
+    const int s_ids[4] = {UC_X86_REG_CS, UC_X86_REG_SS, UC_X86_REG_DS, UC_X86_REG_ES};
+    for (int i = 0; i < 4; ++i) uc_reg_read(uc, s_ids[i], &out.segs[i]);
+    uc_reg_read(uc, UC_X86_REG_GDTR, &out.gdtr);
+    uc_reg_read(uc, UC_X86_REG_GS_BASE, &out.gs_base);
+    return true;
+}
+
+static bool clone_offline_worker(const EmuState& main_st,
+                                 const MainSnapshot& snap,
+                                 std::uint64_t snap_heap,
+                                 std::uint64_t snap_virt,
+                                 std::uint64_t exe_size,
+                                 OfflineWorker& w) {
+    w.st = main_st;
+    w.st.quiet = true;
+    if (uc_open(UC_ARCH_X86, UC_MODE_64, &w.uc) != UC_ERR_OK) return false;
+    uc_engine* uc = w.uc;
+    w.st.uc = uc;
+    for (const auto& cr : snap.regions) {
+        if (uc_mem_map(uc, cr.begin, static_cast<std::size_t>(cr.size), cr.perms) != UC_ERR_OK) return false;
+        uc_mem_write(uc, cr.begin, cr.data.data(), cr.data.size());
+    }
+    const int r_ids[18] = {
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+        UC_X86_REG_RIP, UC_X86_REG_EFLAGS
+    };
+    for (int i = 0; i < 18; ++i) uc_reg_write(uc, r_ids[i], &snap.regs[i]);
+    const int s_ids[4] = {UC_X86_REG_CS, UC_X86_REG_SS, UC_X86_REG_DS, UC_X86_REG_ES};
+    for (int i = 0; i < 4; ++i) uc_reg_write(uc, s_ids[i], &snap.segs[i]);
+    uc_reg_write(uc, UC_X86_REG_GDTR, &snap.gdtr);
+    uc_reg_write(uc, UC_X86_REG_GS_BASE, &snap.gs_base);
+
+    auto b85_chk = +[](uc_engine* u, std::uint64_t addr, std::uint32_t, void*) {
+        if (addr == kDllBase + 0xb85b60ULL) {
+            std::uint64_t r11 = 0;
+            uc_reg_read(u, UC_X86_REG_R11, &r11);
+            if ((r11 & 0xFFULL) != 0) {
+                std::uint64_t zero = 0;
+                uc_reg_write(u, UC_X86_REG_R11, &zero);
+            }
+        } else if (addr == kDllBase + 0x99eb3eULL) {
+            std::uint64_t r10 = 0;
+            uc_reg_read(u, UC_X86_REG_R10, &r10);
+            if ((r10 & 0xFFULL) != 0) {
+                std::uint64_t zero = 0;
+                uc_reg_write(u, UC_X86_REG_R10, &zero);
+            }
+        }
+    };
+    uc_hook_add(uc, &w.h11, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), nullptr, kDllBase + 0x99eb3eULL, kDllBase + 0x99eb3eULL);
+    uc_hook_add(uc, &w.h12, UC_HOOK_CODE, reinterpret_cast<void*>(b85_chk), nullptr, kDllBase + 0xb85b60ULL, kDllBase + 0xb85b60ULL);
+    uc_hook_add(uc, &w.h1, UC_HOOK_CODE, reinterpret_cast<void*>(hook_stub_cb), &w.st, kStubBase, kStubBase + 0x1FFFFF);
+    uc_hook_add(uc, &w.h10, UC_HOOK_CODE, reinterpret_cast<void*>(hook_stub_cb), &w.st, kNtdllBase, 0x7FF910000000ULL);
+    uc_hook_add(uc, &w.h6, UC_HOOK_INTR, reinterpret_cast<void*>(hook_intr_cb), &w.st, 1, 0);
+    uc_hook_add(uc, &w.h2, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
+                reinterpret_cast<void*>(hook_unmapped_cb), &w.st, 1, 0);
+    uc_hook_add(uc, &w.h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &w.st, 1, 0, UC_X86_INS_SYSCALL);
+    uc_hook_add(uc, &w.h_stop_exe, UC_HOOK_CODE,
+                reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t, std::uint32_t, void*) { uc_emu_stop(u); }),
+                nullptr, kExeBase, kExeBase + exe_size - 1);
+
+    uc_context_alloc(uc, &w.snap_ctx);
+    uc_context_save(uc, w.snap_ctx);
+    w.snap_heap = snap_heap;
+    w.snap_virt = snap_virt;
+    w.dt = DirtyTracker{kExeBase, kExeBase + exe_size, {}};
+    uc_hook_add(uc, &w.h_dirty, UC_HOOK_MEM_WRITE,
+                reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t, void* ud) {
+                    auto* d = reinterpret_cast<DirtyTracker*>(ud);
+                    const std::uint64_t pg0 = addr & ~0xFFFULL;
+                    const std::uint64_t pg1 = (addr + static_cast<std::uint64_t>(std::max(1, size)) - 1ULL) & ~0xFFFULL;
+                    for (std::uint64_t pg = pg0; pg <= pg1; pg += 0x1000ULL) {
+                        if (pg >= d->exe_lo && pg < d->exe_hi) continue;
+                        if (d->orig_pages.find(pg) == d->orig_pages.end()) {
+                            std::vector<std::uint8_t> buf(0x1000);
+                            if (uc_mem_read(u, pg, buf.data(), 0x1000) == UC_ERR_OK) {
+                                d->orig_pages.emplace(pg, std::move(buf));
+                            }
+                        }
+                    }
+                }),
+                &w.dt, 1, 0);
+    return true;
+}
+
+static void destroy_offline_worker(OfflineWorker& w) {
+    if (w.h_dirty) uc_hook_del(w.uc, w.h_dirty);
+    if (w.h_stop_exe) uc_hook_del(w.uc, w.h_stop_exe);
+    if (w.snap_ctx) uc_context_free(w.snap_ctx);
+    if (w.uc) uc_close(w.uc);
+    w.uc = nullptr;
+}
+
+static std::uint32_t recover_int3_branches(const EmuState& main_st,
+                                           const MainSnapshot& main_snap,
+                                           std::uint64_t snap_heap,
+                                           std::uint64_t snap_virt,
+                                           std::uint64_t exe_size,
+                                           std::vector<std::uint8_t>& decrypted_text,
+                                           std::uint32_t text_rva,
+                                           std::uint32_t text_end,
+                                           std::uint32_t kued_rva) {
+    struct CcRun { std::uint32_t rva; std::uint8_t eff_len; };
+    std::vector<CcRun> runs;
+    for (std::uint32_t p = text_rva; p < text_end;) {
+        if (decrypted_text[p - text_rva] == 0xCC) {
+            std::uint32_t q = p;
+            while (q < text_end && decrypted_text[q - text_rva] == 0xCC) ++q;
+            const std::uint32_t len = q - p;
+            if (len == 2 || len == 3) runs.push_back({p, 2});
+            else if (len == 6) runs.push_back({p, 6});
+            else if (len >= 5 && len <= 32) {
+                runs.push_back({p, 5});
+                const std::uint32_t aligned = (p + 15U) & ~15U;
+                if (aligned > p && aligned + 5U <= q) runs.push_back({aligned, 5});
+            }
+            p = q;
+        } else {
+            ++p;
+        }
+    }
+    if (runs.empty()) return 0;
+
+    unsigned int n_threads = std::thread::hardware_concurrency();
+    if (n_threads == 0) n_threads = 8;
+    if (n_threads > 16) n_threads = 16;
+    std::cout << "[*] Recovering " << runs.size() << " INT3 branch candidates using " << n_threads << " workers...\n";
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::atomic<std::size_t> next_idx{0};
+    std::atomic<std::uint32_t> patched{0};
+    std::atomic<std::size_t> done_cnt{0};
+    std::mutex log_mtx;
+
+    auto eval_cc = [](int cc, std::uint32_t ef) -> int {
+        const int cf = (ef >> 0) & 1;
+        const int pf = (ef >> 2) & 1;
+        const int zf = (ef >> 6) & 1;
+        const int sf = (ef >> 7) & 1;
+        const int of = (ef >> 11) & 1;
+        int res = 0;
+        switch (cc >> 1) {
+            case 0: res = of; break;
+            case 1: res = cf; break;
+            case 2: res = zf; break;
+            case 3: res = cf | zf; break;
+            case 4: res = sf; break;
+            case 5: res = pf; break;
+            case 6: res = sf ^ of; break;
+            case 7: res = zf | (sf ^ of); break;
+        }
+        return (cc & 1) ? (1 - res) : res;
+    };
+
+    const std::uint32_t vecs[6] = {0x202U, 0x242U, 0x203U, 0x282U, 0xA02U, 0x206U};
+    const std::uint32_t stk_hdr[4] = {0xFFFFFB30U, 0x4D0U, 0xFFFFFB30U, 0x4D0U};
+
+    auto worker_fn = [&]() {
+        OfflineWorker w;
+        if (!clone_offline_worker(main_st, main_snap, snap_heap, snap_virt, exe_size, w)) {
+            destroy_offline_worker(w);
+            return;
+        }
+        const std::uint64_t ravasp = kStackBase + 0x80000ULL;
+        std::vector<std::uint8_t> a2(0x4D0, 0);
+        *reinterpret_cast<std::uint32_t*>(a2.data() + 0x30) = 0x10001F;
+        *reinterpret_cast<std::uint16_t*>(a2.data() + 0x38) = 0x33;
+        *reinterpret_cast<std::uint16_t*>(a2.data() + 0x42) = 0x2B;
+        *reinterpret_cast<std::uint64_t*>(a2.data() + 0x98) = kStackBase + 0x90000ULL;
+        std::vector<std::uint8_t> a1(0x98, 0);
+        *reinterpret_cast<std::uint32_t*>(a1.data() + 0x00) = 0x80000003U;
+        *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 1;
+
+        auto probe = [&](std::uint32_t rva, std::uint32_t ef) -> std::pair<std::uint64_t, std::uint64_t> {
+            if (!w.dt.orig_pages.empty()) {
+                for (const auto& kv : w.dt.orig_pages) {
+                    uc_mem_write(w.uc, kv.first, kv.second.data(), 0x1000);
+                }
+                w.dt.orig_pages.clear();
+            }
+            uc_context_restore(w.uc, w.snap_ctx);
+            const std::uint64_t teb_b = kTebBase;
+            uc_reg_write(w.uc, UC_X86_REG_GS_BASE, &teb_b);
+            w.st.heap_ptr = w.snap_heap;
+            w.st.virt_ptr = w.snap_virt;
+            const std::uint64_t fva = kExeBase + rva;
+            *reinterpret_cast<std::uint32_t*>(a2.data() + 0x44) = ef;
+            *reinterpret_cast<std::uint64_t*>(a2.data() + 0xF8) = fva;
+            uc_mem_write(w.uc, ravasp, a2.data(), a2.size());
+            uc_mem_write(w.uc, ravasp + 0x4D0, stk_hdr, sizeof(stk_hdr));
+            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fva;
+            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = fva;
+            uc_mem_write(w.uc, ravasp + 0x4F0, a1.data(), a1.size());
+            const std::uint64_t frame[5] = {fva, 0x33, ef, kStackBase + 0x90000ULL, 0x2B};
+            uc_mem_write(w.uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
+            uc_mem_write(w.uc, ravasp - 8, &kRetStop, 8);
+            const std::uint64_t rsp_k = ravasp - 8, rcx_k = ravasp + 0x4F0, rdx_k = ravasp;
+            uc_reg_write(w.uc, UC_X86_REG_RSP, &rsp_k);
+            uc_reg_write(w.uc, UC_X86_REG_RCX, &rcx_k);
+            uc_reg_write(w.uc, UC_X86_REG_RDX, &rdx_k);
+            w.st.lazy_iat_mode = true;
+            w.st.last_ntcontinue_rip = 0;
+            std::uint64_t cur = kDllBase + kued_rva;
+            for (int step = 0; step < 16; ++step) {
+                w.st.resume_rip = 0;
+                uc_emu_start(w.uc, cur, kRetStop, 300000000ULL, 200000);
+                if (w.st.resume_rip != 0) { cur = w.st.resume_rip; continue; }
+                break;
+            }
+            w.st.lazy_iat_mode = false;
+            std::uint64_t new_rip = 0, new_rsp = 0, reg_rip = 0;
+            uc_mem_read(w.uc, ravasp + 0xF8, &new_rip, 8);
+            uc_mem_read(w.uc, ravasp + 0x98, &new_rsp, 8);
+            uc_reg_read(w.uc, UC_X86_REG_RIP, &reg_rip);
+            if (new_rip == fva) {
+                if (w.st.last_ntcontinue_rip != 0 && w.st.last_ntcontinue_rip != fva) {
+                    new_rip = w.st.last_ntcontinue_rip;
+                } else if (reg_rip >= kExeBase + text_rva && reg_rip < kExeBase + text_end && reg_rip != fva) {
+                    new_rip = reg_rip;
+                }
+            }
+            return {new_rip, new_rsp};
+        };
+
+        std::uint32_t local_patched = 0;
+        while (true) {
+            const std::size_t s = next_idx.fetch_add(64);
+            if (s >= runs.size()) break;
+            const std::size_t e = std::min(s + 64, runs.size());
+            for (std::size_t idx = s; idx < e; ++idx) {
+                const CcRun run = runs[idx];
+                const std::uint64_t fva = kExeBase + run.rva;
+                const std::uint64_t fallthrough = fva + run.eff_len;
+                auto [r0, sp0] = probe(run.rva, vecs[0]);
+                if (r0 < kExeBase + text_rva || r0 >= kExeBase + text_end || r0 == fva) continue;
+
+                if (run.eff_len == 5) {
+                    if (r0 == fallthrough) continue;
+                    const std::int64_t rel = static_cast<std::int64_t>(r0) - static_cast<std::int64_t>(fallthrough);
+                    if (rel >= INT32_MIN && rel <= INT32_MAX) {
+                        const std::uint8_t op = (sp0 == kStackBase + 0x90000ULL - 8ULL) ? 0xE8 : 0xE9;
+                        const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+                        decrypted_text[run.rva - text_rva] = op;
+                        std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 1, &rel32, 4);
+                        ++local_patched;
+                    }
+                    continue;
+                }
+
+                // len == 2 or 6
+                std::uint64_t target = (r0 != fallthrough) ? r0 : 0;
+                std::uint32_t cand_mask = 0x1FFFFU;
+                auto filter_mask = [&](int vi, int taken) {
+                    std::uint32_t nm = 0;
+                    for (int cc = 0; cc < 16; ++cc) {
+                        if ((cand_mask & (1U << cc)) && eval_cc(cc, vecs[vi]) == taken) nm |= (1U << cc);
+                    }
+                    if ((cand_mask & (1U << 16)) && taken == 1) nm |= (1U << 16);
+                    cand_mask = nm;
+                };
+                filter_mask(0, (r0 != fallthrough) ? 1 : 0);
+
+                for (int vi = 1; vi < 6 && __popcnt(cand_mask) > 1; ++vi) {
+                    bool has0 = false, has1 = false;
+                    for (int cc = 0; cc < 16; ++cc) {
+                        if (cand_mask & (1U << cc)) {
+                            if (eval_cc(cc, vecs[vi])) has1 = true; else has0 = true;
+                        }
+                    }
+                    if (cand_mask & (1U << 16)) has1 = true;
+                    if (!has0 || !has1) continue;
+                    auto [rv, spv] = probe(run.rva, vecs[vi]);
+                    (void)spv;
+                    if (rv < kExeBase + text_rva || rv >= kExeBase + text_end || rv == fva) { cand_mask = 0; break; }
+                    const int taken = (rv != fallthrough) ? 1 : 0;
+                    if (taken && target == 0) target = rv;
+                    filter_mask(vi, taken);
+                }
+
+                if (__popcnt(cand_mask) == 1 && target != 0) {
+                    const std::int64_t rel = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(fallthrough);
+                    int winner = 0;
+                    for (int b = 0; b <= 16; ++b) { if (cand_mask & (1U << b)) { winner = b; break; } }
+                    if (run.eff_len == 2 && rel >= -128 && rel <= 127) {
+                        decrypted_text[run.rva - text_rva] = (winner == 16) ? 0xEB : static_cast<std::uint8_t>(0x70 + winner);
+                        decrypted_text[run.rva - text_rva + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(rel));
+                        ++local_patched;
+                    } else if (run.eff_len == 6 && winner < 16 && rel >= INT32_MIN && rel <= INT32_MAX) {
+                        const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+                        decrypted_text[run.rva - text_rva] = 0x0F;
+                        decrypted_text[run.rva - text_rva + 1] = static_cast<std::uint8_t>(0x80 + winner);
+                        std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 2, &rel32, 4);
+                        ++local_patched;
+                    } else if (run.eff_len == 6 && winner == 16) {
+                        const std::int64_t rel5 = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(fva + 5ULL);
+                        if (rel5 >= INT32_MIN && rel5 <= INT32_MAX) {
+                            const std::int32_t rel32 = static_cast<std::int32_t>(rel5);
+                            decrypted_text[run.rva - text_rva] = (sp0 == kStackBase + 0x90000ULL - 8ULL) ? 0xE8 : 0xE9;
+                            std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 1, &rel32, 4);
+                            ++local_patched;
+                        }
+                    }
+                }
+            }
+            const std::size_t d = done_cnt.fetch_add(e - s) + (e - s);
+            if ((d / 8192) != ((d - (e - s)) / 8192) || d >= runs.size()) {
+                std::lock_guard<std::mutex> lk(log_mtx);
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::cout << "  [INT3] " << d << "/" << runs.size() << " (" << std::fixed << std::setprecision(1) << sec << "s)\n";
+            }
+        }
+        patched.fetch_add(local_patched);
+        destroy_offline_worker(w);
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (unsigned int i = 0; i < n_threads; ++i) threads.emplace_back(worker_fn);
+    for (auto& t : threads) t.join();
+    return patched.load();
 }
 
 } // namespace
@@ -3172,6 +3563,24 @@ int main(int argc, char* argv[]) {
                 if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) {
                     run_kued(kued_rva, rva + 0x800U);
                 }
+            }
+
+            // Pass 4: multi-threaded INT3 branch trap recovery (clone main UC state)
+            if (!dt.orig_pages.empty()) {
+                for (const auto& kv : dt.orig_pages) uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
+                dt.orig_pages.clear();
+            }
+            uc_context_restore(uc, snap_ctx);
+            { const std::uint64_t teb_b = kTebBase; uc_reg_write(uc, UC_X86_REG_GS_BASE, &teb_b); }
+            st.heap_ptr = snap_heap;
+            st.virt_ptr = snap_virt;
+            uc_mem_write(uc, kExeBase + text_rva, decrypted_text.data(), decrypted_text.size());
+            MainSnapshot main_snap;
+            if (capture_main_snapshot(uc, main_snap)) {
+                const std::uint32_t int3_patched = recover_int3_branches(
+                    st, main_snap, snap_heap, snap_virt, exe_pe.size_of_image,
+                    decrypted_text, text_rva, text_end, kued_rva);
+                std::cout << "[+] Recovered INT3 branch traps: " << int3_patched << "\n";
             }
 
             std::size_t after_enc = 0;
