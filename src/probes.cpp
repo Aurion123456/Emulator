@@ -65,6 +65,10 @@ using WsaSendToFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const 
 using SendToFn = int(WINAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
 using NtQsiFn = NTSTATUS(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
 using NtQvmFn = NTSTATUS(WINAPI*)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+using NtPvmFn = NTSTATUS(WINAPI*)(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG);
+using NtContFn = NTSTATUS(WINAPI*)(PCONTEXT, BOOLEAN);
+using NtSifFn = NTSTATUS(WINAPI*)(HANDLE, PVOID, PVOID, ULONG, ULONG);
+using GetMitigationFn = BOOL(WINAPI*)(HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
 using CrdpFn = BOOL(WINAPI*)(HANDLE, PBOOL);
 using NtQipFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 using NtQitFn = NTSTATUS(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -163,6 +167,10 @@ std::atomic<void*> g_wsasendto{nullptr};
 std::atomic<void*> g_sendto{nullptr};
 std::atomic<void*> g_ntqsi{nullptr};
 std::atomic<void*> g_ntqvm{nullptr};
+std::atomic<void*> g_ntpvm{nullptr};
+std::atomic<void*> g_ntcont{nullptr};
+std::atomic<void*> g_ntsif{nullptr};
+std::atomic<void*> g_get_mitigation{nullptr};
 std::atomic<void*> g_crdp{nullptr};
 std::atomic<void*> g_ntqip{nullptr};
 std::atomic<void*> g_ntqit{nullptr};
@@ -342,6 +350,39 @@ BOOL WINAPI vp(LPVOID addr, SIZE_T len, DWORD new_prot, PDWORD old_prot) {
     BOOL r = fn ? fn(addr, len, new_prot, old_prot) : FALSE;
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ProtChange, detlog::DetVerdict::Observed,
                 EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(addr), len, new_prot, old_prot ? *old_prot : 0);
+    return r;
+}
+
+NTSTATUS WINAPI nt_pvm(HANDLE proc, PVOID* base_addr, PSIZE_T region_size, ULONG new_prot, PULONG old_prot) {
+    auto fn = reinterpret_cast<NtPvmFn>(g_ntpvm.load(std::memory_order_acquire));
+    NTSTATUS st = fn ? fn(proc, base_addr, region_size, new_prot, old_prot) : static_cast<NTSTATUS>(0xC0000001L);
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::ProtChange, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), base_addr ? reinterpret_cast<uintptr_t>(*base_addr) : 0,
+                region_size ? *region_size : 0, new_prot, old_prot ? *old_prot : 0);
+    return st;
+}
+
+NTSTATUS WINAPI nt_continue(PCONTEXT ctx, BOOLEAN test_alert) {
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), ctx ? ctx->Rip : 0, static_cast<uint64_t>(test_alert), 0, 0);
+    auto fn = reinterpret_cast<NtContFn>(g_ntcont.load(std::memory_order_acquire));
+    return fn ? fn(ctx, test_alert) : static_cast<NTSTATUS>(0xC0000001L);
+}
+
+NTSTATUS WINAPI nt_sif(HANDLE file, PVOID io_status, PVOID file_info, ULONG len, ULONG info_class) {
+    auto fn = reinterpret_cast<NtSifFn>(g_ntsif.load(std::memory_order_acquire));
+    NTSTATUS st = fn ? fn(file, io_status, file_info, len, info_class) : static_cast<NTSTATUS>(0xC0000001L);
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HandleQuery, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(file), info_class, len,
+                static_cast<uint64_t>(static_cast<uint32_t>(st)));
+    return st;
+}
+
+BOOL WINAPI get_mitigation_policy(HANDLE proc, PROCESS_MITIGATION_POLICY policy, PVOID buf, SIZE_T len) {
+    auto fn = reinterpret_cast<GetMitigationFn>(g_get_mitigation.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(proc, policy, buf, len) : FALSE;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::EnvAccess, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), static_cast<uint64_t>(policy), len, static_cast<uint64_t>(r), 0);
     return r;
 }
 
@@ -1507,6 +1548,10 @@ bool hook(const char* name, void* real, void** out) {
         {"#20", g_sendto, reinterpret_cast<void*>(&send_to)},
         {"NtQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
         {"NtQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
+        {"NtProtectVirtualMemory", g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
+        {"NtContinue", g_ntcont, reinterpret_cast<void*>(&nt_continue)},
+        {"NtSetInformationFile", g_ntsif, reinterpret_cast<void*>(&nt_sif)},
+        {"GetProcessMitigationPolicy", g_get_mitigation, reinterpret_cast<void*>(&get_mitigation_policy)},
         {"CheckRemoteDebuggerPresent", g_crdp, reinterpret_cast<void*>(&crdp)},
         {"NtQueryInformationProcess", g_ntqip, reinterpret_cast<void*>(&nt_qip)},
         {"NtQueryInformationThread", g_ntqit, reinterpret_cast<void*>(&nt_qit)},
@@ -1516,6 +1561,9 @@ bool hook(const char* name, void* real, void** out) {
         {"NtOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
         {"ZwQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
         {"ZwQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
+        {"ZwProtectVirtualMemory", g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
+        {"ZwContinue", g_ntcont, reinterpret_cast<void*>(&nt_continue)},
+        {"ZwSetInformationFile", g_ntsif, reinterpret_cast<void*>(&nt_sif)},
         {"ZwQueryInformationProcess", g_ntqip, reinterpret_cast<void*>(&nt_qip)},
         {"ZwQueryInformationThread", g_ntqit, reinterpret_cast<void*>(&nt_qit)},
         {"ZwGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
@@ -1562,8 +1610,8 @@ uintptr_t wrapper_for(const char* symbol) {
         {"VirtualProtect", reinterpret_cast<void*>(&vp)},
         {"IsDebuggerPresent", reinterpret_cast<void*>(&dbg)},
         {"GetProcAddress", reinterpret_cast<void*>(&gpa)},
-        {"RegQueryValueExA", reinterpret_cast<void*>(&g_reg_query_a)},
-        {"RegQueryValueExW", reinterpret_cast<void*>(&g_reg_query_w)},
+        {"RegQueryValueExA", reinterpret_cast<void*>(&reg_query_a)},
+        {"RegQueryValueExW", reinterpret_cast<void*>(&reg_query_w)},
         {"CreateToolhelp32Snapshot", reinterpret_cast<void*>(&snap)},
         {"K32EnumProcessModules", reinterpret_cast<void*>(&enum_mods)},
         {"EnumProcessModules", reinterpret_cast<void*>(&enum_mods)},
@@ -1616,6 +1664,10 @@ uintptr_t wrapper_for(const char* symbol) {
         {"#20", reinterpret_cast<void*>(&send_to)},
         {"NtQuerySystemInformation", reinterpret_cast<void*>(&nt_qsi)},
         {"NtQueryVirtualMemory", reinterpret_cast<void*>(&nt_qvm)},
+        {"NtProtectVirtualMemory", reinterpret_cast<void*>(&nt_pvm)},
+        {"NtContinue", reinterpret_cast<void*>(&nt_continue)},
+        {"NtSetInformationFile", reinterpret_cast<void*>(&nt_sif)},
+        {"GetProcessMitigationPolicy", reinterpret_cast<void*>(&get_mitigation_policy)},
         {"CheckRemoteDebuggerPresent", reinterpret_cast<void*>(&crdp)},
         {"NtQueryInformationProcess", reinterpret_cast<void*>(&nt_qip)},
         {"NtQueryInformationThread", reinterpret_cast<void*>(&nt_qit)},
@@ -1625,6 +1677,9 @@ uintptr_t wrapper_for(const char* symbol) {
         {"NtOpenSection", reinterpret_cast<void*>(&nt_open_sec)},
         {"ZwQuerySystemInformation", reinterpret_cast<void*>(&nt_qsi)},
         {"ZwQueryVirtualMemory", reinterpret_cast<void*>(&nt_qvm)},
+        {"ZwProtectVirtualMemory", reinterpret_cast<void*>(&nt_pvm)},
+        {"ZwContinue", reinterpret_cast<void*>(&nt_continue)},
+        {"ZwSetInformationFile", reinterpret_cast<void*>(&nt_sif)},
         {"ZwQueryInformationProcess", reinterpret_cast<void*>(&nt_qip)},
         {"ZwQueryInformationThread", reinterpret_cast<void*>(&nt_qit)},
         {"ZwGetContextThread", reinterpret_cast<void*>(&nt_gct)},

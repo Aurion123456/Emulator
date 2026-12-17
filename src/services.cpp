@@ -337,7 +337,7 @@ bool hash(const uint8_t* input, size_t len, uint8_t out[32]) {
 }
 
 bool install() {
-    if (profile::RULE_COUNT > 32) return false;
+    if constexpr (profile::RULE_COUNT > 32) return false;
     if (state::veh()) return true;
     void* handle = AddVectoredExceptionHandler(1, veh_filter);
     if (!handle) return false;
