@@ -186,6 +186,7 @@ struct EmuState {
     std::uint32_t dll_b85_r11_rva = 0;
     const std::vector<std::uint8_t>* exe_bytes = nullptr;
     const std::vector<std::uint8_t>* dll_bytes = nullptr;
+    const std::vector<std::uint8_t>* dll_mapped = nullptr;
     std::unordered_map<std::uint64_t, std::uint64_t> file_sizes;
     std::unordered_map<std::uint64_t, std::uint64_t> file_pos;
     std::unordered_map<std::uint64_t, std::string> file_paths;
@@ -222,6 +223,134 @@ static std::uint32_t find_aob_rva(const std::vector<std::uint8_t>& img, std::ini
         if (ok) return static_cast<std::uint32_t>(i);
     }
     return 0;
+}
+
+static bool dispatch_dll_seh(uc_engine* uc,
+                             const EmuState& st,
+                             std::uint64_t fault_rip,
+                             std::uint32_t ex_code,
+                             std::uint64_t& out_resume_rip) {
+    if (!st.dll_mapped || st.dll_mapped->size() < sizeof(IMAGE_DOS_HEADER)) return false;
+    const auto& img = *st.dll_mapped;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > img.size()) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    const auto& edd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (edd.VirtualAddress == 0 || edd.Size < 12 || edd.VirtualAddress + edd.Size > img.size()) return false;
+
+    const auto* rfs = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(img.data() + edd.VirtualAddress);
+    const std::size_t rf_cnt = edd.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+    auto find_rf = [&](std::uint32_t rva) -> const IMAGE_RUNTIME_FUNCTION_ENTRY* {
+        std::size_t lo = 0, hi = rf_cnt;
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            if (rfs[mid].EndAddress <= rva) lo = mid + 1;
+            else if (rfs[mid].BeginAddress > rva) hi = mid;
+            else return &rfs[mid];
+        }
+        return nullptr;
+    };
+
+    std::uint64_t cur_rsp = 0, cur_rbp = 0;
+    uc_reg_read(uc, UC_X86_REG_RSP, &cur_rsp);
+    uc_reg_read(uc, UC_X86_REG_RBP, &cur_rbp);
+    std::uint32_t cur_rva = static_cast<std::uint32_t>(fault_rip - kDllBase);
+
+    for (int depth = 0; depth < 16; ++depth) {
+        const auto* rf = find_rf(cur_rva);
+        if (!rf || rf->UnwindInfoAddress + 4 > img.size()) {
+            // Leaf function: return address is at [cur_rsp]
+            std::uint64_t ret_va = 0;
+            if (uc_mem_read(uc, cur_rsp, &ret_va, 8) != UC_ERR_OK) return false;
+            if (ret_va < kDllBase || ret_va >= kDllBase + img.size()) return false;
+            cur_rsp += 8;
+            cur_rva = static_cast<std::uint32_t>(ret_va - kDllBase - 1ULL);
+            continue;
+        }
+        std::uint32_t ui_rva = rf->UnwindInfoAddress;
+        std::uint32_t alloc = 0;
+        std::uint32_t frame_reg = 0, frame_off = 0;
+        bool check_eh = false;
+        std::uint32_t scope_off = 0;
+        for (int chain = 0; chain < 8; ++chain) {
+            if (ui_rva + 4 > img.size()) return false;
+            const std::uint8_t* ui = img.data() + ui_rva;
+            const std::uint8_t flags = ui[0] >> 3;
+            const std::uint8_t ncodes = ui[2];
+            if (chain == 0) {
+                frame_reg = ui[3] & 0xF;
+                frame_off = static_cast<std::uint32_t>(ui[3] >> 4) * 16U;
+            }
+            const std::uint32_t codes_bytes = ((static_cast<std::uint32_t>(ncodes) + 1U) & ~1U) * 2U;
+            if (ui_rva + 4U + codes_bytes > img.size()) return false;
+            const std::uint16_t* codes = reinterpret_cast<const std::uint16_t*>(ui + 4);
+            for (std::uint32_t ci = 0; ci < ncodes;) {
+                const std::uint16_t c = codes[ci];
+                const std::uint8_t op = static_cast<std::uint8_t>((c >> 8) & 0xF);
+                const std::uint8_t info = static_cast<std::uint8_t>((c >> 12) & 0xF);
+                if (op == 0) { alloc += 8; ci += 1; }
+                else if (op == 1) {
+                    if (info == 0 && ci + 1 < ncodes) { alloc += static_cast<std::uint32_t>(codes[ci + 1]) * 8U; ci += 2; }
+                    else if (info == 1 && ci + 2 < ncodes) {
+                        std::uint32_t sz = 0;
+                        std::memcpy(&sz, &codes[ci + 1], 4);
+                        alloc += sz;
+                        ci += 3;
+                    } else ci += 1;
+                }
+                else if (op == 2) { alloc += static_cast<std::uint32_t>(info) * 8U + 8U; ci += 1; }
+                else if (op == 3) { ci += 1; }
+                else if (op == 4 || op == 6 || op == 8) { ci += 2; }
+                else if (op == 5 || op == 9) { ci += 3; }
+                else if (op == 10) { alloc += (info ? 48U : 40U); ci += 1; }
+                else ci += 1;
+            }
+            if ((flags & 4) != 0) {
+                if (ui_rva + 4U + codes_bytes + 12U > img.size()) return false;
+                const auto* chained = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(ui + 4U + codes_bytes);
+                ui_rva = chained->UnwindInfoAddress;
+                continue;
+            }
+            if (depth > 0 && (flags & 1) != 0) {
+                check_eh = true;
+                scope_off = ui_rva + 4U + codes_bytes;
+            }
+            break;
+        }
+        const std::uint64_t est_rsp = (frame_reg == 5 && cur_rbp >= kStackBase && cur_rbp < kStackBase + 0x100000ULL)
+                                          ? (cur_rbp - frame_off + alloc)
+                                          : (cur_rsp + alloc);
+        if (check_eh && scope_off + 8 <= img.size()) {
+            const std::uint32_t cnt = *reinterpret_cast<const std::uint32_t*>(img.data() + scope_off + 4);
+            if (cnt > 0 && cnt <= 64 && scope_off + 8 + cnt * 16 <= img.size()) {
+                const std::uint32_t* tbl = reinterpret_cast<const std::uint32_t*>(img.data() + scope_off + 8);
+                for (std::uint32_t si = 0; si < cnt; ++si) {
+                    const std::uint32_t b = tbl[si * 4 + 0];
+                    const std::uint32_t e = tbl[si * 4 + 1];
+                    const std::uint32_t h = tbl[si * 4 + 2];
+                    const std::uint32_t j = tbl[si * 4 + 3];
+                    if (b <= cur_rva && cur_rva < e && h != 0 && j != 0) {
+                        const std::uint64_t ex64 = ex_code;
+                        const std::uint64_t target_rsp =
+                            (frame_reg == 5 && cur_rbp >= kStackBase && cur_rbp < kStackBase + 0x100000ULL)
+                                ? (cur_rbp - frame_off)
+                                : cur_rsp;
+                        uc_reg_write(uc, UC_X86_REG_RSP, &target_rsp);
+                        uc_reg_write(uc, UC_X86_REG_RBP, &cur_rbp);
+                        uc_reg_write(uc, UC_X86_REG_RAX, &ex64);
+                        out_resume_rip = kDllBase + j;
+                        return true;
+                    }
+                }
+            }
+        }
+        std::uint64_t ret_va = 0;
+        if (uc_mem_read(uc, est_rsp, &ret_va, 8) != UC_ERR_OK) return false;
+        if (ret_va < kDllBase || ret_va >= kDllBase + img.size()) return false;
+        cur_rsp = est_rsp + 8ULL;
+        cur_rva = static_cast<std::uint32_t>(ret_va - kDllBase - 1ULL);
+    }
+    return false;
 }
 
 static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, const char* dll_name);
@@ -1064,6 +1193,16 @@ static void hook_intr_cb(uc_engine* uc, std::uint32_t intno, void* ud) {
                 uc_emu_stop(uc);
                 return;
             }
+        }
+        std::uint64_t seh_resume = 0;
+        const std::uint32_t ex_code = (intno == 3) ? 0x80000003U : 0x80000004U;
+        if (dispatch_dll_seh(uc, *st, rip, ex_code, seh_resume)) {
+            st->resume_rip = seh_resume;
+            if (!st->lazy_iat_mode && !st->quiet) {
+                std::cout << "[SEH] rip=0x" << std::hex << rip << " -> resume=0x" << seh_resume << std::dec << "\n";
+            }
+            uc_emu_stop(uc);
+            return;
         }
     }
     if (st->dispatch_exe_int3 && intno == 3 && rip >= kExeBase && rip < kExeBase + st->exe_image_size && st->kued_rva != 0) {
@@ -2515,6 +2654,7 @@ static bool call_emu(uc_engine* uc, EmuState& st, std::uint64_t target, std::uin
                     uc_reg_read(uc, UC_X86_REG_EFLAGS, &ef);
                     ef &= ~0x100ULL;
                     uc_reg_write(uc, UC_X86_REG_EFLAGS, &ef);
+                    std::uint64_t seh_resume = 0;
                     if (st.dll_int1_src != 0 && st.dll_int1_dst != 0 && cur_rip == kDllBase + st.dll_int1_src) {
                         std::uint64_t rsp_v = 0, rbp_v = 0;
                         uc_reg_read(uc, UC_X86_REG_RSP, &rsp_v);
@@ -2526,6 +2666,10 @@ static bool call_emu(uc_engine* uc, EmuState& st, std::uint64_t target, std::uin
                         uc_reg_write(uc, UC_X86_REG_RSP, &rsp_v);
                         uc_reg_write(uc, UC_X86_REG_RAX, &ex);
                         cur = kDllBase + st.dll_int1_dst;
+                        std::cout << "[INT1-SEH] rip=0x" << std::hex << cur_rip << " -> resume=0x" << cur << std::dec << "\n";
+                    } else if (cur_rip >= kDllBase && cur_rip < kDllBase + st.dll_image_size &&
+                               dispatch_dll_seh(uc, st, cur_rip, 0x80000004U, seh_resume)) {
+                        cur = seh_resume;
                         std::cout << "[INT1-SEH] rip=0x" << std::hex << cur_rip << " -> resume=0x" << cur << std::dec << "\n";
                     } else {
                         std::cout << "[INT1] rip=0x" << std::hex << cur_rip << std::dec << "\n";
@@ -3210,6 +3354,7 @@ int main(int argc, char* argv[]) {
     st.dll_image_size = dll_pe.size_of_image;
     st.exe_bytes = &raw_exe;
     st.dll_bytes = &raw_dll;
+    st.dll_mapped = &dll_pe.image;
     st.dll_int3_seh_dst = find_aob_rva(dll_pe.image, {0xC7, 0x45, 0x04, -1, -1, -1, -1, 0x44, 0x8B, 0x5D, 0x04, 0xC6, 0x45, 0x03, 0x00, 0xEB});
     st.dll_ss_int3_dst = find_aob_rva(dll_pe.image, {0xC7, 0x45, 0x04, -1, -1, -1, -1, 0x44, 0x8B, 0x55, 0x04, 0x45, 0x85, 0xD2, 0x78, 0x03});
     {
