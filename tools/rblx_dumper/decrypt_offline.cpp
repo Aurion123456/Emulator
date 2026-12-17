@@ -1011,7 +1011,9 @@ static void hook_intr_cb(uc_engine* uc, std::uint32_t intno, void* ud) {
         uc_reg_write(uc, UC_X86_REG_RSP, &new_rsp);
         uc_reg_write(uc, UC_X86_REG_RAX, &ex_code);
         st->resume_rip = kDllBase + 0xc13e7fULL;
-        std::cout << "[INT3-SEH] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
+        if (!st->lazy_iat_mode) {
+            std::cout << "[INT3-SEH] rip=0x" << std::hex << rip << " -> resume=0x" << st->resume_rip << std::dec << "\n";
+        }
         uc_emu_stop(uc);
         return;
     }
@@ -2308,7 +2310,7 @@ static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, 
                         std::uint32_t ssn = 0;
                         std::memcpy(&ssn, img.data() + fn_rva + 4, 4);
                         st.name_to_ssn[sym] = ssn;
-                        st.va_to_export[base + fn_rva] = {dll_name, sym};
+                        st.va_to_export.emplace(base + fn_rva, std::make_pair(dll_name, sym));
                         if (sym.rfind("Nt", 0) == 0 || st.ssn_to_name.find(ssn) == st.ssn_to_name.end()) {
                             st.ssn_to_name[ssn] = sym;
                         }
@@ -2316,7 +2318,7 @@ static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, 
                         const std::uint64_t stub_va = alloc_stub(st, dll_name, sym);
                         const std::size_t sidx = static_cast<std::size_t>((stub_va - kStubBase) / 16ULL);
                         st.va_to_stub[base + fn_rva] = sidx;
-                        st.va_to_export[base + fn_rva] = {dll_name, sym};
+                        st.va_to_export.emplace(base + fn_rva, std::make_pair(dll_name, sym));
                     }
                 }
             }
@@ -2407,7 +2409,7 @@ static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, 
             const std::uint64_t stub_va = alloc_stub(st, dll_name, sym);
             const std::size_t sidx = static_cast<std::size_t>((stub_va - kStubBase) / 16ULL);
             st.va_to_stub[base + code_off] = sidx;
-            st.va_to_export[base + code_off] = {dll_name, sym};
+            st.va_to_export.emplace(base + code_off, std::make_pair(dll_name, sym));
             // Clean non-hook prologue: mov [rsp+8], rbx; ret (intercepted by hook_stub_cb at code_off)
             pe[code_off + 0] = 0x48;
             pe[code_off + 1] = 0x89;
@@ -2904,10 +2906,11 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
             std::uint32_t q = p;
             while (q < text_end && decrypted_text[q - text_rva] == 0xCC) ++q;
             const std::uint32_t len = q - p;
-            if (len == 2 || len == 3) runs.push_back({p, 2});
+            const bool post_ret_pad = (p > text_rva && (q & 15U) == 0 && decrypted_text[p - 1 - text_rva] == 0xC3);
+            if ((len == 2 || len == 3) && !post_ret_pad) runs.push_back({p, 2});
             else if (len == 6) runs.push_back({p, 6});
             else if (len >= 5 && len <= 32) {
-                runs.push_back({p, 5});
+                if (!post_ret_pad) runs.push_back({p, 5});
                 const std::uint32_t aligned = (p + 15U) & ~15U;
                 if (aligned > p && aligned + 5U <= q) runs.push_back({aligned, 5});
             }
@@ -3000,7 +3003,7 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
             std::uint64_t cur = kDllBase + kued_rva;
             for (int step = 0; step < 16; ++step) {
                 w.st.resume_rip = 0;
-                uc_emu_start(w.uc, cur, kRetStop, 300000000ULL, 200000);
+                uc_emu_start(w.uc, cur, kRetStop, 50000ULL, 40000);
                 if (w.st.resume_rip != 0) { cur = w.st.resume_rip; continue; }
                 break;
             }
@@ -3122,7 +3125,12 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
 int main(int argc, char* argv[]) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
-    fs::path raw_dir = (argc > 1) ? fs::path(argv[1]) : (fs::path(argv[0]).parent_path() / "raw_cdn");
+    bool no_int3 = false;
+    fs::path raw_dir = fs::path(argv[0]).parent_path() / "raw_cdn";
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--no-int3") no_int3 = true;
+        else raw_dir = fs::path(argv[i]);
+    }
     auto raw_exe = read_file(raw_dir / "RobloxPlayerBeta.exe");
     auto raw_dll = read_file(raw_dir / "RobloxPlayerBeta.dll");
     if (raw_exe.empty() || raw_dll.empty()) {
@@ -3576,7 +3584,7 @@ int main(int argc, char* argv[]) {
             st.virt_ptr = snap_virt;
             uc_mem_write(uc, kExeBase + text_rva, decrypted_text.data(), decrypted_text.size());
             MainSnapshot main_snap;
-            if (capture_main_snapshot(uc, main_snap)) {
+            if (!no_int3 && capture_main_snapshot(uc, main_snap)) {
                 const std::uint32_t int3_patched = recover_int3_branches(
                     st, main_snap, snap_heap, snap_virt, exe_pe.size_of_image,
                     decrypted_text, text_rva, text_end, kued_rva);
@@ -3655,7 +3663,11 @@ int main(int argc, char* argv[]) {
                 for (std::uint32_t rva = iat_start; rva + 8 <= iat_end; rva += 8) {
                     std::uint64_t v = 0;
                     std::memcpy(&v, out_bytes.data() + rva, 8);
-                    if (v != 0 && v < 0x100000ULL) lazy_slots.push_back(rva);
+                    if (v != 0 &&
+                        st.va_to_export.find(v) == st.va_to_export.end() &&
+                        !(v >= kDllBase && v < kDllBase + dll_pe.size_of_image)) {
+                        lazy_slots.push_back(rva);
+                    }
                 }
                 if (!lazy_slots.empty()) {
                     std::unordered_map<std::uint32_t, std::uint32_t> call_sites;
@@ -3727,11 +3739,15 @@ int main(int argc, char* argv[]) {
                         std::uint64_t api_va = 0;
                         for (int attempt = 0; attempt < 3 && api_va == 0; ++attempt) {
                             st.last_ntcontinue_rip = 0;
-                            uc_mem_write(uc, kStackBase, snap_stack.data(), snap_stack.size());
-                            uc_mem_write(uc, kTebBase, snap_teb.data(), snap_teb.size());
-                            uc_mem_write(uc, kPebBase, snap_peb.data(), snap_peb.size());
-                            for (const auto& rw : snap_dll_rw) {
-                                uc_mem_write(uc, rw.va, rw.data.data(), rw.data.size());
+                            if (attempt == 0) {
+                                uc_mem_write(uc, kStackBase + 0x7C000ULL, snap_stack.data() + 0x7C000, 0x18000);
+                            } else {
+                                uc_mem_write(uc, kStackBase, snap_stack.data(), snap_stack.size());
+                                uc_mem_write(uc, kTebBase, snap_teb.data(), snap_teb.size());
+                                uc_mem_write(uc, kPebBase, snap_peb.data(), snap_peb.size());
+                                for (const auto& rw : snap_dll_rw) {
+                                    uc_mem_write(uc, rw.va, rw.data.data(), rw.data.size());
+                                }
                             }
                             run_kued_va(kued_rva, token, ret_site);
                             std::uint64_t new_slot = 0, new_rip = 0, reg_rip = 0;
