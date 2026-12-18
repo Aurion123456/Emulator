@@ -2348,8 +2348,16 @@ static bool resolve_pe_imports(uc_engine* uc, EmuState& st, std::uint64_t base, 
     return true;
 }
 
-static std::vector<std::string> read_sys32_export_names(const char* dll_name, EmuState* st_for_ssn = nullptr, const std::string& raw_dir = {}) {
-    std::vector<std::string> out;
+struct Sys32Exports {
+    std::uint32_t base = 1;
+    std::uint32_t num_funcs = 0;
+    std::vector<bool> valid_slot;
+    std::vector<std::string> slot_name;
+    std::vector<std::pair<std::string, std::uint16_t>> named;
+};
+
+static Sys32Exports read_sys32_exports(const char* dll_name, EmuState* st_for_ssn = nullptr, const std::string& raw_dir = {}) {
+    Sys32Exports out;
     char sys_dir[MAX_PATH]{};
     GetSystemDirectoryA(sys_dir, MAX_PATH);
     fs::path p = fs::path(sys_dir) / dll_name;
@@ -2379,37 +2387,61 @@ static std::vector<std::string> read_sys32_export_names(const char* dll_name, Em
     const std::uint32_t names_raw = r2f(exp->AddressOfNames);
     const std::uint32_t funcs_raw = r2f(exp->AddressOfFunctions);
     const std::uint32_t ords_raw = r2f(exp->AddressOfNameOrdinals);
-    if (names_raw == 0) return out;
-    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
-        std::uint32_t nrva = 0;
-        std::memcpy(&nrva, raw.data() + names_raw + i * 4, 4);
-        const std::uint32_t nraw = r2f(nrva);
-        if (nraw != 0 && nraw < raw.size()) {
-            const char* s = reinterpret_cast<const char*>(raw.data() + nraw);
-            std::string nm(s, strnlen(s, std::min<std::size_t>(256, raw.size() - nraw)));
-            if (!nm.empty()) {
-                if (st_for_ssn && funcs_raw != 0 && ords_raw != 0) {
+    if (funcs_raw == 0 || exp->NumberOfFunctions == 0 || exp->NumberOfFunctions > 16384) return out;
+
+    out.base = exp->Base;
+    out.num_funcs = exp->NumberOfFunctions;
+    out.valid_slot.assign(out.num_funcs, false);
+    out.slot_name.resize(out.num_funcs);
+
+    for (DWORD j = 0; j < exp->NumberOfFunctions; ++j) {
+        if (funcs_raw + (j + 1) * 4 > raw.size()) break;
+        std::uint32_t frva = 0;
+        std::memcpy(&frva, raw.data() + funcs_raw + j * 4, 4);
+        if (frva != 0) {
+            out.valid_slot[j] = true;
+            out.slot_name[j] = "ord_" + std::to_string(exp->Base + j);
+        }
+    }
+
+    if (names_raw != 0 && ords_raw != 0) {
+        for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+            std::uint32_t nrva = 0;
+            std::memcpy(&nrva, raw.data() + names_raw + i * 4, 4);
+            const std::uint32_t nraw = r2f(nrva);
+            if (nraw != 0 && nraw < raw.size()) {
+                const char* s = reinterpret_cast<const char*>(raw.data() + nraw);
+                std::string nm(s, strnlen(s, std::min<std::size_t>(256, raw.size() - nraw)));
+                if (!nm.empty()) {
                     std::uint16_t ord = 0;
                     std::memcpy(&ord, raw.data() + ords_raw + i * 2, 2);
                     if (ord < exp->NumberOfFunctions) {
-                        std::uint32_t frva = 0;
-                        std::memcpy(&frva, raw.data() + funcs_raw + ord * 4, 4);
-                        const std::uint32_t fraw = r2f(frva);
-                        if (fraw != 0 && fraw + 8 <= raw.size() &&
-                            raw[fraw] == 0x4C && raw[fraw + 1] == 0x8B && raw[fraw + 2] == 0xD1 && raw[fraw + 3] == 0xB8) {
-                            std::uint32_t ssn = 0;
-                            std::memcpy(&ssn, raw.data() + fraw + 4, 4);
-                            st_for_ssn->name_to_ssn[nm] = ssn;
-                            if (nm.rfind("Nt", 0) == 0 || st_for_ssn->ssn_to_name.find(ssn) == st_for_ssn->ssn_to_name.end()) {
-                                st_for_ssn->ssn_to_name[ssn] = nm;
+                        out.valid_slot[ord] = true;
+                        if (out.slot_name[ord].rfind("ord_", 0) == 0 || out.slot_name[ord].empty()) {
+                            out.slot_name[ord] = nm;
+                        }
+                        out.named.emplace_back(nm, ord);
+                        if (st_for_ssn) {
+                            std::uint32_t frva = 0;
+                            std::memcpy(&frva, raw.data() + funcs_raw + ord * 4, 4);
+                            const std::uint32_t fraw = r2f(frva);
+                            if (fraw != 0 && fraw + 8 <= raw.size() &&
+                                raw[fraw] == 0x4C && raw[fraw + 1] == 0x8B && raw[fraw + 2] == 0xD1 && raw[fraw + 3] == 0xB8) {
+                                std::uint32_t ssn = 0;
+                                std::memcpy(&ssn, raw.data() + fraw + 4, 4);
+                                st_for_ssn->name_to_ssn[nm] = ssn;
+                                if (nm.rfind("Nt", 0) == 0 || st_for_ssn->ssn_to_name.find(ssn) == st_for_ssn->ssn_to_name.end()) {
+                                    st_for_ssn->ssn_to_name[ssn] = nm;
+                                }
                             }
                         }
                     }
                 }
-                out.push_back(std::move(nm));
             }
         }
     }
+    std::sort(out.named.begin(), out.named.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    out.named.erase(std::unique(out.named.begin(), out.named.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), out.named.end());
     return out;
 }
 
@@ -2537,17 +2569,23 @@ static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, 
         }
     }
 
-    constexpr std::uint32_t kImgSz = 0x40000;
+    constexpr std::uint32_t kImgSz = 0x80000;
     uc_mem_map(uc, base, kImgSz, UC_PROT_ALL);
     st.mod_bases[base] = dll_name;
 
-    std::vector<std::string> exports = read_sys32_export_names(dll_name, is_ntdll ? &st : nullptr, st.raw_dir);
-    if (is_ntdll &&
-        std::find(exports.begin(), exports.end(), "KiUserExceptionDispatcher") == exports.end()) {
-        exports.push_back("KiUserExceptionDispatcher");
+    Sys32Exports exports = read_sys32_exports(dll_name, is_ntdll ? &st : nullptr, st.raw_dir);
+    if (is_ntdll) {
+        auto has_kued = std::any_of(exports.named.begin(), exports.named.end(),
+                                    [](const auto& p) { return p.first == "KiUserExceptionDispatcher"; });
+        if (!has_kued) {
+            const std::uint16_t kued_ord = static_cast<std::uint16_t>(exports.num_funcs);
+            exports.valid_slot.push_back(true);
+            exports.slot_name.push_back("KiUserExceptionDispatcher");
+            exports.named.emplace_back("KiUserExceptionDispatcher", kued_ord);
+            exports.num_funcs++;
+            std::sort(exports.named.begin(), exports.named.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
     }
-    std::sort(exports.begin(), exports.end());
-    exports.erase(std::unique(exports.begin(), exports.end()), exports.end());
 
     std::vector<std::uint8_t> pe(kImgSz, 0);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(pe.data());
@@ -2564,39 +2602,40 @@ static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, 
     {
         auto* sec = IMAGE_FIRST_SECTION(nt);
         std::memcpy(sec[0].Name, ".rdata", 6);
-        sec[0].Misc.VirtualSize = 0x1F000;
+        sec[0].Misc.VirtualSize = 0x3F000;
         sec[0].VirtualAddress = 0x1000;
-        sec[0].SizeOfRawData = 0x1F000;
+        sec[0].SizeOfRawData = 0x3F000;
         sec[0].PointerToRawData = 0x1000;
         sec[0].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
         std::memcpy(sec[1].Name, ".text", 5);
-        sec[1].Misc.VirtualSize = kImgSz - 0x20000;
-        sec[1].VirtualAddress = 0x20000;
-        sec[1].SizeOfRawData = kImgSz - 0x20000;
-        sec[1].PointerToRawData = 0x20000;
+        sec[1].Misc.VirtualSize = kImgSz - 0x40000;
+        sec[1].VirtualAddress = 0x40000;
+        sec[1].SizeOfRawData = kImgSz - 0x40000;
+        sec[1].PointerToRawData = 0x40000;
         sec[1].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
     }
 
-    const std::uint32_t n = static_cast<std::uint32_t>(exports.size());
+    const std::uint32_t nf = exports.num_funcs;
+    const std::uint32_t nn = static_cast<std::uint32_t>(exports.named.size());
     const std::uint32_t exp_rva = 0x1000;
     const std::uint32_t funcs_off = 0x1040;
-    const std::uint32_t names_off = funcs_off + n * 4;
-    const std::uint32_t ords_off = names_off + n * 4;
-    std::uint32_t str_off = ords_off + n * 2;
-    std::uint32_t code_off = 0x20000;
+    const std::uint32_t names_off = funcs_off + nf * 4;
+    const std::uint32_t ords_off = names_off + nn * 4;
+    std::uint32_t str_off = ords_off + nn * 2;
+    std::uint32_t code_off = 0x40000;
 
     auto* exp = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(pe.data() + exp_rva);
-    exp->Base = 1;
-    exp->NumberOfFunctions = n;
-    exp->NumberOfNames = n;
+    exp->Base = exports.base;
+    exp->NumberOfFunctions = nf;
+    exp->NumberOfNames = nn;
     exp->AddressOfFunctions = funcs_off;
     exp->AddressOfNames = names_off;
     exp->AddressOfNameOrdinals = ords_off;
 
-    std::uint32_t written = 0;
     std::uint32_t zw_idx = 0;
-    for (std::uint32_t i = 0; i < n && code_off + 16 <= kImgSz - 0x1000 && str_off + 256 < code_off; ++i) {
-        const std::string& sym = exports[i];
+    for (std::uint32_t j = 0; j < nf && code_off + 16 <= kImgSz - 0x1000; ++j) {
+        if (!exports.valid_slot[j]) continue;
+        const std::string& sym = exports.slot_name[j];
         if (is_ntdll && sym.rfind("Zw", 0) == 0) {
             st.zw_to_name[zw_idx++] = sym;
         }
@@ -2629,18 +2668,20 @@ static void build_fake_sys_dll(uc_engine* uc, EmuState& st, std::uint64_t base, 
             pe[code_off + 5] = 0xC3;
         }
         code_off += 16;
+        std::memcpy(pe.data() + funcs_off + j * 4, &fn_rva, 4);
+    }
 
-        std::memcpy(pe.data() + funcs_off + i * 4, &fn_rva, 4);
+    std::uint32_t written_names = 0;
+    for (std::uint32_t i = 0; i < nn && str_off + 256 < 0x40000; ++i) {
+        const std::string& sym = exports.named[i].first;
+        const std::uint16_t ord = exports.named[i].second;
         std::memcpy(pe.data() + names_off + i * 4, &str_off, 4);
-        std::uint16_t ord = static_cast<std::uint16_t>(i);
         std::memcpy(pe.data() + ords_off + i * 2, &ord, 2);
-
         std::memcpy(pe.data() + str_off, sym.data(), sym.size() + 1);
         str_off += static_cast<std::uint32_t>(sym.size() + 1);
-        ++written;
+        ++written_names;
     }
-    exp->NumberOfFunctions = written;
-    exp->NumberOfNames = written;
+    exp->NumberOfNames = written_names;
 
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress = exp_rva;
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size = str_off - exp_rva;
@@ -2819,6 +2860,25 @@ static std::uint32_t rebuild_pdata(std::vector<std::uint8_t>& img,
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_va;
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = rt_bytes;
     return static_cast<std::uint32_t>(starts.size());
+}
+
+static std::uint32_t apply_real_pdata(std::vector<std::uint8_t>& img,
+                                      std::uint32_t pdata_rva,
+                                      std::uint32_t pdata_size) {
+    if (pdata_rva == 0 || pdata_size < 12 || pdata_rva + pdata_size > img.size()) return 0;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img.data());
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (sec[i].VirtualAddress == pdata_rva && sec[i].Name[0] == '\0') {
+            std::memcpy(sec[i].Name, ".pdata\0\0", 8);
+            break;
+        }
+    }
+    const std::uint32_t dir_sz = (pdata_size + 3U) & ~3U;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_rva;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = dir_sz;
+    return pdata_size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
 }
 
 static std::uint32_t rebuild_idata_from_map(
@@ -3129,30 +3189,64 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
                                            std::uint32_t text_rva,
                                            std::uint32_t text_end,
                                            std::uint32_t kued_rva) {
-    struct CcRun { std::uint32_t rva; std::uint8_t eff_len; };
-    std::vector<CcRun> runs;
-    for (std::uint32_t p = text_rva; p < text_end;) {
-        if (decrypted_text[p - text_rva] == 0xCC) {
-            std::uint32_t q = p;
-            while (q < text_end && decrypted_text[q - text_rva] == 0xCC) ++q;
-            const std::uint32_t len = q - p;
-            const bool post_ret_pad = ((q & 15U) == 0) && (
-                (p > text_rva && decrypted_text[p - 1 - text_rva] == 0xC3) ||
-                (p >= text_rva + 3 && decrypted_text[p - 3 - text_rva] == 0xC2) ||
-                (p >= text_rva + 6 && decrypted_text[p - 6 - text_rva] == 0xFF && decrypted_text[p - 5 - text_rva] == 0x25)
-            );
-            if ((len == 2 || len == 3) && !post_ret_pad) runs.push_back({p, 2});
-            else if (len == 6) runs.push_back({p, 6});
-            else if (len >= 5 && len <= 32) {
-                if (!post_ret_pad) runs.push_back({p, 5});
-                const std::uint32_t aligned = (p + 15U) & ~15U;
-                if (aligned > p && aligned + 5U <= q) runs.push_back({aligned, 5});
+    std::unordered_map<std::uint64_t, std::uint32_t> api_to_iat_slot;
+    for (const auto& cr : main_snap.regions) {
+        if (kExeBase + text_end >= cr.begin && kExeBase + text_end < cr.begin + cr.size) {
+            const std::size_t off0 = static_cast<std::size_t>(kExeBase + text_end - cr.begin);
+            const std::size_t off1 = std::min<std::size_t>(cr.data.size(), off0 + 0x20000U);
+            for (std::size_t o = off0; o + 8 <= off1; o += 8) {
+                std::uint64_t v = 0;
+                std::memcpy(&v, cr.data.data() + o, 8);
+                if (main_st.va_to_export.find(v) != main_st.va_to_export.end()) {
+                    const std::uint32_t slot_rva = static_cast<std::uint32_t>((cr.begin + o) - kExeBase);
+                    api_to_iat_slot.emplace(v, slot_rva);
+                }
             }
-            p = q;
-        } else {
-            ++p;
+            break;
         }
     }
+
+    struct CcRun { std::uint32_t rva; std::uint8_t eff_len; };
+    auto collect_runs = [&]() {
+        std::vector<CcRun> out;
+        for (std::uint32_t p = text_rva; p < text_end;) {
+            if (decrypted_text[p - text_rva] == 0xCC) {
+                std::uint32_t q = p;
+                while (q < text_end && decrypted_text[q - text_rva] == 0xCC) ++q;
+                const std::uint32_t len = q - p;
+                if (len == 2) out.push_back({p, 2});
+                else if (len == 3) {
+                    out.push_back({p, 2});
+                    out.push_back({p + 1U, 2});
+                }
+                else if (len == 6) out.push_back({p, 6});
+                else if (len >= 5) {
+                    if (len <= 64 || (p & 15U) == 0) {
+                        out.push_back({p, 5});
+                        if (len >= 7 && len <= 8) out.push_back({p, 6});
+                    }
+                    if (len >= 7 && len <= 10) {
+                        out.push_back({p + 1U, 6});
+                        out.push_back({p + 1U, 5});
+                    }
+                    const std::uint32_t aligned4 = (p + 3U) & ~3U;
+                    const std::uint32_t aligned = (p + 15U) & ~15U;
+                    if (len <= 64 && aligned4 > p && aligned4 < aligned) {
+                        if (aligned4 + 2U <= q) out.push_back({aligned4, 2});
+                        if (aligned4 + 5U <= q) out.push_back({aligned4, 5});
+                    }
+                    if (aligned > p && aligned + 5U <= q) out.push_back({aligned, 5});
+                    if (len <= 32 && aligned + 4U + 5U <= q) out.push_back({aligned + 4U, 5});
+                    if (len <= 64 && aligned + 16U + 5U <= q) out.push_back({aligned + 16U, 5});
+                }
+                p = q;
+            } else {
+                ++p;
+            }
+        }
+        return out;
+    };
+    std::vector<CcRun> runs = collect_runs();
     if (runs.empty()) return 0;
 
     unsigned int n_threads = std::thread::hardware_concurrency();
@@ -3165,6 +3259,7 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
     std::atomic<std::uint32_t> patched{0};
     std::atomic<std::size_t> done_cnt{0};
     std::mutex log_mtx;
+    std::vector<std::uint8_t> run_patched(runs.size(), 0);
 
     auto eval_cc = [](int cc, std::uint32_t ef) -> int {
         const int cf = (ef >> 0) & 1;
@@ -3189,12 +3284,36 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
     const std::uint32_t vecs[6] = {0x202U, 0x242U, 0x203U, 0x282U, 0xA02U, 0x206U};
     const std::uint32_t stk_hdr[4] = {0xFFFFFB30U, 0x4D0U, 0xFFFFFB30U, 0x4D0U};
 
-    auto worker_fn = [&]() {
+    auto run_pass = [&](const std::vector<std::size_t>& work_list, bool log_progress) {
+        std::atomic<std::size_t> list_pos{0};
+        std::atomic<std::size_t> pass_done{0};
+        std::atomic<std::uint32_t> pass_patched{0};
+        auto worker_fn = [&]() {
         OfflineWorker w;
         if (!clone_offline_worker(main_st, main_snap, snap_heap, snap_virt, exe_size, w)) {
             destroy_offline_worker(w);
             return;
         }
+        w.dt.exe_lo = 0;
+        w.dt.exe_hi = 0;
+        uc_hook h_dirty_exe = 0, h_dirty_peb = 0;
+        auto dirty_cb2 = +[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t, void* ud) {
+            auto* d = reinterpret_cast<DirtyTracker*>(ud);
+            const std::uint64_t pg0 = addr & ~0xFFFULL;
+            const std::uint64_t pg1 = (addr + static_cast<std::uint64_t>(std::max(1, size)) - 1ULL) & ~0xFFFULL;
+            for (std::uint64_t pg = pg0; pg <= pg1; pg += 0x1000ULL) {
+                if (d->orig_pages.find(pg) == d->orig_pages.end()) {
+                    std::vector<std::uint8_t> buf(0x1000);
+                    if (uc_mem_read(u, pg, buf.data(), 0x1000) == UC_ERR_OK) {
+                        d->orig_pages.emplace(pg, std::move(buf));
+                    }
+                }
+            }
+        };
+        uc_hook_add(w.uc, &h_dirty_exe, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(dirty_cb2),
+                    &w.dt, kExeBase, kExeBase + exe_size - 1);
+        uc_hook_add(w.uc, &h_dirty_peb, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(dirty_cb2),
+                    &w.dt, kPebBase, kPebBase + 0xFFFFULL);
         const std::uint64_t ravasp = kStackBase + 0x80000ULL;
         std::vector<std::uint8_t> a2(0x4D0, 0);
         *reinterpret_cast<std::uint32_t*>(a2.data() + 0x30) = 0x10001F;
@@ -3220,6 +3339,10 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
             uc_reg_write(w.uc, UC_X86_REG_GS_BASE, &teb_b);
             w.st.heap_ptr = w.snap_heap;
             w.st.virt_ptr = w.snap_virt;
+            w.st.last_error = main_st.last_error;
+            w.st.next_fls = main_st.next_fls;
+            w.st.fls_slots = main_st.fls_slots;
+            w.st.alloc_sizes = main_st.alloc_sizes;
             const std::uint64_t fva = kExeBase + rva;
             *reinterpret_cast<std::uint32_t*>(a2.data() + 0x44) = ef;
             *reinterpret_cast<std::uint64_t*>(a2.data() + 0xF8) = fva;
@@ -3240,7 +3363,7 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
             std::uint64_t cur = kDllBase + kued_rva;
             for (int step = 0; step < 16; ++step) {
                 w.st.resume_rip = 0;
-                uc_emu_start(w.uc, cur, kRetStop, 25000ULL, 25000);
+                uc_emu_start(w.uc, cur, kRetStop, 0, 100000);
                 if (w.st.resume_rip != 0) { cur = w.st.resume_rip; continue; }
                 break;
             }
@@ -3261,14 +3384,34 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
 
         std::uint32_t local_patched = 0;
         while (true) {
-            const std::size_t s = next_idx.fetch_add(64);
-            if (s >= runs.size()) break;
-            const std::size_t e = std::min(s + 64, runs.size());
-            for (std::size_t idx = s; idx < e; ++idx) {
+            const std::size_t s = list_pos.fetch_add(64);
+            if (s >= work_list.size()) break;
+            const std::size_t e = std::min(s + 64, work_list.size());
+            for (std::size_t k = s; k < e; ++k) {
+                const std::size_t idx = work_list[k];
                 const CcRun run = runs[idx];
+                if (decrypted_text[run.rva - text_rva] != 0xCC) {
+                    run_patched[idx] = 1;
+                    continue;
+                }
                 const std::uint64_t fva = kExeBase + run.rva;
                 const std::uint64_t fallthrough = fva + run.eff_len;
                 auto [r0, sp0] = probe(run.rva, vecs[0]);
+                if (run.eff_len == 6) {
+                    auto iat_it = api_to_iat_slot.find(r0);
+                    if (iat_it != api_to_iat_slot.end()) {
+                        const std::int64_t rel = static_cast<std::int64_t>(iat_it->second) - static_cast<std::int64_t>(run.rva + 6U);
+                        if (rel >= INT32_MIN && rel <= INT32_MAX) {
+                            const std::int32_t disp = static_cast<std::int32_t>(rel);
+                            decrypted_text[run.rva - text_rva] = 0xFF;
+                            decrypted_text[run.rva - text_rva + 1] = (sp0 == kStackBase + 0x90000ULL - 8ULL) ? 0x15 : 0x25;
+                            std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 2, &disp, 4);
+                            run_patched[idx] = 1;
+                            ++local_patched;
+                            continue;
+                        }
+                    }
+                }
                 if (r0 < kExeBase + text_rva || r0 >= kExeBase + text_end || r0 == fva) continue;
 
                 if (run.eff_len == 5) {
@@ -3279,6 +3422,7 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
                         const std::int32_t rel32 = static_cast<std::int32_t>(rel);
                         decrypted_text[run.rva - text_rva] = op;
                         std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 1, &rel32, 4);
+                        run_patched[idx] = 1;
                         ++local_patched;
                     }
                     continue;
@@ -3286,6 +3430,7 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
 
                 // len == 2 or 6
                 std::uint64_t target = (r0 != fallthrough) ? r0 : 0;
+                bool all_fallthrough = (r0 == fallthrough);
                 std::uint32_t cand_mask = 0x1FFFFU;
                 auto filter_mask = [&](int vi, int taken) {
                     std::uint32_t nm = 0;
@@ -3297,36 +3442,59 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
                 };
                 filter_mask(0, (r0 != fallthrough) ? 1 : 0);
 
-                for (int vi = 1; vi < 6 && __popcnt(cand_mask) > 1; ++vi) {
-                    bool has0 = false, has1 = false;
-                    for (int cc = 0; cc < 16; ++cc) {
-                        if (cand_mask & (1U << cc)) {
-                            if (eval_cc(cc, vecs[vi])) has1 = true; else has0 = true;
+                for (int vi = 1; vi < 6 && (__popcnt(cand_mask) > 1 || all_fallthrough); ++vi) {
+                    if (!all_fallthrough) {
+                        bool has0 = false, has1 = false;
+                        for (int cc = 0; cc < 16; ++cc) {
+                            if (cand_mask & (1U << cc)) {
+                                if (eval_cc(cc, vecs[vi])) has1 = true; else has0 = true;
+                            }
                         }
+                        if (cand_mask & (1U << 16)) has1 = true;
+                        if (!has0 || !has1) continue;
                     }
-                    if (cand_mask & (1U << 16)) has1 = true;
-                    if (!has0 || !has1) continue;
                     auto [rv, spv] = probe(run.rva, vecs[vi]);
                     (void)spv;
-                    if (rv < kExeBase + text_rva || rv >= kExeBase + text_end || rv == fva) { cand_mask = 0; break; }
+                    if (rv < kExeBase + text_rva || rv >= kExeBase + text_end || rv == fva) {
+                        cand_mask = 0;
+                        all_fallthrough = false;
+                        break;
+                    }
                     const int taken = (rv != fallthrough) ? 1 : 0;
-                    if (taken && target == 0) target = rv;
+                    if (taken) {
+                        all_fallthrough = false;
+                        if (target == 0) target = rv;
+                    }
                     filter_mask(vi, taken);
                 }
 
-                if (__popcnt(cand_mask) == 1 && target != 0) {
+                if (all_fallthrough) {
+                    if (run.eff_len == 2) {
+                        decrypted_text[run.rva - text_rva] = 0x66;
+                        decrypted_text[run.rva - text_rva + 1] = 0x90;
+                        run_patched[idx] = 1;
+                        ++local_patched;
+                    } else if (run.eff_len == 6) {
+                        static constexpr std::uint8_t kNop6[6] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+                        std::memcpy(decrypted_text.data() + (run.rva - text_rva), kNop6, 6);
+                        run_patched[idx] = 1;
+                        ++local_patched;
+                    }
+                } else if (__popcnt(cand_mask) == 1 && target != 0) {
                     const std::int64_t rel = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(fallthrough);
                     int winner = 0;
                     for (int b = 0; b <= 16; ++b) { if (cand_mask & (1U << b)) { winner = b; break; } }
                     if (run.eff_len == 2 && rel >= -128 && rel <= 127) {
                         decrypted_text[run.rva - text_rva] = (winner == 16) ? 0xEB : static_cast<std::uint8_t>(0x70 + winner);
                         decrypted_text[run.rva - text_rva + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(rel));
+                        run_patched[idx] = 1;
                         ++local_patched;
                     } else if (run.eff_len == 6 && winner < 16 && rel >= INT32_MIN && rel <= INT32_MAX) {
                         const std::int32_t rel32 = static_cast<std::int32_t>(rel);
                         decrypted_text[run.rva - text_rva] = 0x0F;
                         decrypted_text[run.rva - text_rva + 1] = static_cast<std::uint8_t>(0x80 + winner);
                         std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 2, &rel32, 4);
+                        run_patched[idx] = 1;
                         ++local_patched;
                     } else if (run.eff_len == 6 && winner == 16) {
                         const std::int64_t rel5 = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(fva + 5ULL);
@@ -3334,26 +3502,52 @@ static std::uint32_t recover_int3_branches(const EmuState& main_st,
                             const std::int32_t rel32 = static_cast<std::int32_t>(rel5);
                             decrypted_text[run.rva - text_rva] = (sp0 == kStackBase + 0x90000ULL - 8ULL) ? 0xE8 : 0xE9;
                             std::memcpy(decrypted_text.data() + (run.rva - text_rva) + 1, &rel32, 4);
+                            run_patched[idx] = 1;
                             ++local_patched;
                         }
                     }
                 }
             }
-            const std::size_t d = done_cnt.fetch_add(e - s) + (e - s);
-            if ((d / 8192) != ((d - (e - s)) / 8192) || d >= runs.size()) {
+            const std::size_t d = pass_done.fetch_add(e - s) + (e - s);
+            if (log_progress && ((d / 8192) != ((d - (e - s)) / 8192) || d >= work_list.size())) {
                 std::lock_guard<std::mutex> lk(log_mtx);
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                std::cout << "  [INT3] " << d << "/" << runs.size() << " (" << std::fixed << std::setprecision(1) << sec << "s)\n";
+                std::cout << "  [INT3] " << d << "/" << work_list.size() << " (" << std::fixed << std::setprecision(1) << sec << "s)\n";
             }
         }
-        patched.fetch_add(local_patched);
+        pass_patched.fetch_add(local_patched);
+        if (h_dirty_peb) uc_hook_del(w.uc, h_dirty_peb);
+        if (h_dirty_exe) uc_hook_del(w.uc, h_dirty_exe);
         destroy_offline_worker(w);
     };
+        std::vector<std::thread> threads;
+        threads.reserve(n_threads);
+        for (unsigned int i = 0; i < n_threads; ++i) threads.emplace_back(worker_fn);
+        for (auto& t : threads) t.join();
+        return pass_patched.load();
+    };
 
-    std::vector<std::thread> threads;
-    threads.reserve(n_threads);
-    for (unsigned int i = 0; i < n_threads; ++i) threads.emplace_back(worker_fn);
-    for (auto& t : threads) t.join();
+    for (int pass = 1; pass <= 16; ++pass) {
+        if (pass > 1) {
+            runs = collect_runs();
+        }
+        std::vector<std::size_t> todo;
+        todo.reserve(runs.size());
+        for (std::size_t i = 0; i < runs.size(); ++i) {
+            if (decrypted_text[runs[i].rva - text_rva] == 0xCC) {
+                todo.push_back(i);
+            }
+        }
+        if (todo.empty()) break;
+        const std::uint32_t got = run_pass(todo, pass == 1);
+        if (pass > 1 && got > 0) {
+            std::cout << "  [INT3] Pass " << pass << " recovered +" << got << " missed/revealed traps.\n";
+        }
+        patched.fetch_add(got);
+        if (got == 0) break;
+    }
+    (void)next_idx;
+    (void)done_cnt;
     return patched.load();
 }
 
@@ -3812,6 +4006,54 @@ int main(int argc, char* argv[]) {
             std::cout << "[+] Auto-resolved KuedHandler=0x" << std::hex << kued_rva
                       << " SecretBase=0x" << st.secret_base << std::dec
                       << " | Encrypted pages (>7.2): " << before_enc << "/" << total_pages << "\n";
+
+            // Extract original .pdata decrypted by Hyperion DllMain in heap/virt
+            std::uint32_t pd_rva = 0, pd_sz = 0;
+            for (WORD i = 0; i < e_nt->FileHeader.NumberOfSections; ++i) {
+                if (e_sec[i].Name[0] == '\0' && e_sec[i].Misc.VirtualSize > 0x10000) {
+                    pd_rva = e_sec[i].VirtualAddress;
+                    pd_sz = e_sec[i].Misc.VirtualSize;
+                    break;
+                }
+            }
+            std::vector<std::uint8_t> recovered_pdata;
+            if (pd_rva != 0 && pd_sz >= 24) {
+                auto scan_pdata = [&](std::uint64_t base, std::uint64_t sz) {
+                    if (!recovered_pdata.empty()) return;
+                    const std::uint64_t chunk = 16ULL * 1024 * 1024;
+                    for (std::uint64_t off = 0; off < sz; off += chunk) {
+                        const std::uint64_t cur_sz = std::min<std::uint64_t>(chunk, sz - off);
+                        std::vector<std::uint8_t> mem(cur_sz);
+                        if (uc_mem_read(uc, base + off, mem.data(), cur_sz) != UC_ERR_OK) continue;
+                        for (std::size_t i = 0; i + 24 <= cur_sz; i += 4) {
+                            std::uint32_t b0, e0, u0, b1;
+                            std::memcpy(&b0, mem.data() + i, 4);
+                            std::memcpy(&e0, mem.data() + i + 4, 4);
+                            std::memcpy(&u0, mem.data() + i + 8, 4);
+                            std::memcpy(&b1, mem.data() + i + 12, 4);
+                            if (b0 == text_rva && e0 > text_rva && e0 < text_rva + 0x2000U &&
+                                u0 >= text_end && u0 < pd_rva && b1 >= e0 && b1 < text_rva + 0x3000U) {
+                                std::vector<std::uint8_t> cand(pd_sz);
+                                if (uc_mem_read(uc, base + off + i, cand.data(), pd_sz) == UC_ERR_OK) {
+                                    const std::size_t last_off = (static_cast<std::size_t>(pd_sz) / 12U - 1U) * 12U;
+                                    std::uint32_t lb = 0, le = 0;
+                                    std::memcpy(&lb, cand.data() + last_off, 4);
+                                    std::memcpy(&le, cand.data() + last_off + 4, 4);
+                                    if (lb >= text_rva && lb < le && le <= text_end) {
+                                        recovered_pdata = std::move(cand);
+                                        std::cout << "[+] Extracted original .pdata from Hyperion memory: 0x"
+                                                  << std::hex << (base + off + i) << std::dec
+                                                  << " (" << (pd_sz / 12U) << " entries)\n";
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                scan_pdata(kHeapBase, st.heap_ptr - kHeapBase);
+                scan_pdata(0x40000000ULL, st.virt_ptr - 0x40000000ULL);
+            }
             const auto t0 = std::chrono::steady_clock::now();
 
             // Pass 1: 32KB (8-page) cluster decryption
@@ -4170,9 +4412,15 @@ int main(int argc, char* argv[]) {
                 std::cout << "[+] Resolved MSVC EntryPoint: 0x" << std::hex << real_ep << std::dec << "\n";
             }
 
-            const std::uint32_t pdata_cnt = rebuild_pdata(out_bytes, text_rva, text_end);
-            if (pdata_cnt > 0) {
-                std::cout << "[+] Rebuilt .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+            if (!recovered_pdata.empty() && pd_rva != 0 && pd_rva + pd_sz <= out_bytes.size()) {
+                std::memcpy(out_bytes.data() + pd_rva, recovered_pdata.data(), pd_sz);
+                const std::uint32_t pdata_cnt = apply_real_pdata(out_bytes, pd_rva, pd_sz);
+                std::cout << "[+] Restored original .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+            } else {
+                const std::uint32_t pdata_cnt = rebuild_pdata(out_bytes, text_rva, text_end);
+                if (pdata_cnt > 0) {
+                    std::cout << "[+] Rebuilt .pdata (EXCEPTION): " << pdata_cnt << " RUNTIME_FUNCTION entries.\n";
+                }
             }
 
             const fs::path out_pe = (argc > 2) ? fs::path(argv[2]) : (raw_dir.parent_path() / "RobloxPlayerBeta.exe.offline_decrypted.exe");

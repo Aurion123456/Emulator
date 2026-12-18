@@ -175,11 +175,18 @@ bool sec(uint8_t* base) {
 
 const char* proc_name_for_symbol(const char* symbol) {
     if (!symbol) return nullptr;
+    const char* digits = nullptr;
     if (symbol[0] == '#' && symbol[1] >= '0' && symbol[1] <= '9') {
+        digits = symbol + 1;
+    } else if (symbol[0] == 'o' && symbol[1] == 'r' && symbol[2] == 'd' && symbol[3] == '_' &&
+               symbol[4] >= '0' && symbol[4] <= '9') {
+        digits = symbol + 4;
+    }
+    if (digits) {
         uint32_t ord = 0;
-        for (size_t i = 1; symbol[i] != '\0'; ++i) {
-            if (symbol[i] < '0' || symbol[i] > '9') return symbol;
-            ord = ord * 10 + static_cast<uint32_t>(symbol[i] - '0');
+        for (size_t i = 0; digits[i] != '\0'; ++i) {
+            if (digits[i] < '0' || digits[i] > '9') return symbol;
+            ord = ord * 10 + static_cast<uint32_t>(digits[i] - '0');
             if (ord > 0xFFFFu) return symbol;
         }
         return reinterpret_cast<const char*>(static_cast<uintptr_t>(ord));

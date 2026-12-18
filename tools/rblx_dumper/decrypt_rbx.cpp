@@ -887,17 +887,30 @@ static std::uint32_t recover_int3_branches(const DecryptConfig& cfg,
             std::uint32_t q = p;
             while (q < t_limit && out_bytes[q] == 0xCC) ++q;
             const std::uint32_t len = q - p;
-            const bool post_ret_pad = ((q & 15U) == 0) && (
-                (p > cfg.text_rva && out_bytes[p - 1] == 0xC3) ||
-                (p >= cfg.text_rva + 3 && out_bytes[p - 3] == 0xC2) ||
-                (p >= cfg.text_rva + 6 && out_bytes[p - 6] == 0xFF && out_bytes[p - 5] == 0x25)
-            );
-            if ((len == 2 || len == 3) && !post_ret_pad) runs.push_back({p, 2});
+            if (len == 2) runs.push_back({p, 2});
+            else if (len == 3) {
+                runs.push_back({p, 2});
+                runs.push_back({p + 1U, 2});
+            }
             else if (len == 6) runs.push_back({p, 6});
-            else if (len >= 5 && len <= 32) {
-                if (!post_ret_pad) runs.push_back({p, 5});
+            else if (len >= 5) {
+                if (len <= 64 || (p & 15U) == 0) {
+                    runs.push_back({p, 5});
+                    if (len >= 7 && len <= 8) runs.push_back({p, 6});
+                }
+                if (len >= 7 && len <= 10) {
+                    runs.push_back({p + 1U, 6});
+                    runs.push_back({p + 1U, 5});
+                }
+                const std::uint32_t aligned4 = (p + 3U) & ~3U;
                 const std::uint32_t aligned = (p + 15U) & ~15U;
+                if (len <= 64 && aligned4 > p && aligned4 < aligned) {
+                    if (aligned4 + 2U <= q) runs.push_back({aligned4, 2});
+                    if (aligned4 + 5U <= q) runs.push_back({aligned4, 5});
+                }
                 if (aligned > p && aligned + 5U <= q) runs.push_back({aligned, 5});
+                if (len <= 32 && aligned + 4U + 5U <= q) runs.push_back({aligned + 4U, 5});
+                if (len <= 64 && aligned + 16U + 5U <= q) runs.push_back({aligned + 16U, 5});
             }
             p = q;
         } else {
@@ -990,7 +1003,7 @@ static std::uint32_t recover_int3_branches(const DecryptConfig& cfg,
             uc_reg_write(uc, UC_X86_REG_RCX, &rcx_k);
             uc_reg_write(uc, UC_X86_REG_RDX, &rdx_k);
 
-            uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, 25000);
+            uc_emu_start(uc, cfg.dll_base + cfg.kued_handler, ret_addr, 0, 100000);
             inst.state.capture_ntcontinue = false;
 
             std::uint64_t new_rip = 0, new_rsp = 0, reg_rip = 0, reg_rsp = 0;

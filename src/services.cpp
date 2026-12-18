@@ -217,9 +217,26 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        if (detlog::enabled() && rec->ExceptionCode != 0x406D1388u && rec->ExceptionCode != 0x40010006u) {
+            uint64_t base = reinterpret_cast<uintptr_t>(state::base());
+            uint64_t rva = (cx->Rip >= base) ? (cx->Rip - base) : cx->Rip;
+            detlog::trace_fmt("veh exc=0x%08lx rip=0x%llx rva=0x%llx",
+                              rec->ExceptionCode,
+                              static_cast<unsigned long long>(cx->Rip),
+                              static_cast<unsigned long long>(rva));
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     uint64_t fault = reinterpret_cast<uintptr_t>(rec->ExceptionAddress);
+    if (detlog::enabled()) {
+        uint64_t base = reinterpret_cast<uintptr_t>(state::base());
+        uint64_t rva = (cx->Rip >= base) ? (cx->Rip - base) : cx->Rip;
+        uint64_t info1 = (rec->NumberParameters >= 2) ? rec->ExceptionInformation[1] : 0;
+        detlog::trace_fmt("veh av rip=0x%llx rva=0x%llx target=0x%llx",
+                          static_cast<unsigned long long>(cx->Rip),
+                          static_cast<unsigned long long>(rva),
+                          static_cast<unsigned long long>(info1));
+    }
     if (static_cast<int64_t>(fault) < -0x1000) {
         return EXCEPTION_CONTINUE_SEARCH;
     }

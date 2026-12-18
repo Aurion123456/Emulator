@@ -52,7 +52,21 @@ def main() -> int:
         raw_payload = bytearray()
         raw_payload += b[text[2]:text[2] + text_map]
         raw_payload += struct.pack("<Q", count)
-        raw_payload += b[pdata[2]:pdata[2] + pdata_size]
+        pdata_buf = bytearray(b[pdata[2]:pdata[2] + pdata_size])
+        unwind_dst_rva = sections[""][0] if "" in sections and sections[""][1] > 0x10000 else pdata[0]
+        if count >= 2 and pdata_size >= 12:
+            dummy_ui_rva = unwind_dst_rva + pdata_size - 4
+            relocated = 0
+            for idx in range(count - 1):
+                off = idx * 12 + 8
+                ui_rva = struct.unpack_from("<I", pdata_buf, off)[0]
+                if ui_rva >= pdata[0] or ui_rva >= unwind_dst_rva + pdata_size:
+                    struct.pack_into("<I", pdata_buf, off, dummy_ui_rva)
+                    relocated += 1
+            if relocated > 0:
+                struct.pack_into("<III", pdata_buf, pdata_size - 12, 0xFFFFFFF0, 0xFFFFFFF4, 0x00000001)
+                print(f"  relocated {relocated} out-of-image UNWIND_INFO RVAs -> 0x{dummy_ui_rva:X}")
+        raw_payload += pdata_buf
 
         traps = raw_payload[:text_vsize].count(TRAP)
         if traps > MAX_TRAPS:
