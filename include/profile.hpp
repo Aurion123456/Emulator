@@ -6,11 +6,11 @@
 
 namespace profile {
 
-inline constexpr const char* CLIENT_VERSION = "43c2aca1168645f1";
+inline constexpr const char* CLIENT_VERSION = "unknown";
 inline constexpr const char* CLIENT_BUILD = "0.751.0.7511594";
-inline constexpr const char* SOURCE_SHA256 = "ed57422866192cd265cf7cf4d0acfc5c68e84e6c2177ccc0fab9f3bb3e7423ac";
-inline constexpr const char* TRAP_PAYLOAD_SHA256 = "ed57422866192cd265cf7cf4d0acfc5c68e84e6c2177ccc0fab9f3bb3e7423ac";
-inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "fd44fcc0a45ac326948abf9ac5b9739b989f5e5c1939f9f73ef272f4dc2f939a";
+inline constexpr const char* SOURCE_SHA256 = "19eac8f830837a0f9cd2b966131bf9e59309b68c784d3bd69616d23228e815ff";
+inline constexpr const char* TRAP_PAYLOAD_SHA256 = "19eac8f830837a0f9cd2b966131bf9e59309b68c784d3bd69616d23228e815ff";
+inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "98d38617d5b19c061edac5846c0ef04fad874af36754dc93847eddd6bf5f8ec9";
 inline constexpr const char* PAYLOAD_ARCHIVE = "payload.zst";
 
 inline constexpr bool PROTECTED_SERVICES_VERIFIED = false;
@@ -20,13 +20,13 @@ inline constexpr bool CHALLENGE_CONSTANTS_VERIFIED = false;
 inline constexpr bool ORIGINAL_HOST_HEADERS_VERIFIED = false;
 inline constexpr bool RUNTIME_VERIFIED = false;
 
-inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0997E000;
-inline constexpr uint32_t IMAGE_SIZE = 0x0997E000;
-inline constexpr uint32_t ORIGINAL_ENTRY = 0x064F4390;
+inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0997C000;
+inline constexpr uint32_t IMAGE_SIZE = 0x09975000;
+inline constexpr uint32_t ORIGINAL_ENTRY = 0x09973004;
 inline constexpr uint32_t IMAGE_TIMESTAMP = 0x1B3F138A;
 inline constexpr uint32_t TEXT_RVA = 0x00001000;
-inline constexpr uint32_t TEXT_MAP = 0x06939000;
-inline constexpr uint32_t PAYLOAD_TEXT = 0x06939000;
+inline constexpr uint32_t TEXT_MAP = 0x0693825C;
+inline constexpr uint32_t PAYLOAD_TEXT = 0x0693825C;
 inline constexpr uint32_t PROFILE_PAD_BYTES = 0x00000200;
 inline constexpr uint32_t UNWIND_RVA = 0x09454000;
 inline constexpr uint32_t UNWIND_COUNT = 0x00042CA9;
@@ -39,7 +39,7 @@ inline constexpr uint32_t RAW_TASKSCHEDULER = 0x0939D8E8;
 inline constexpr uint32_t HEARTBEAT_NAME = 0x00000000;
 inline constexpr uint32_t JOB_START = 0x000000C8;
 inline constexpr uint32_t HEARTBEAT_NAME_OFFSET = 0x00000018;
-inline constexpr uint32_t RESTORED_ENTRY = 0x064F421C;
+inline constexpr uint32_t RESTORED_ENTRY = 0x064F4390;
 inline constexpr uint32_t WATERMARK_ENTRY = 0x064F4390;
 inline constexpr uint32_t TEXT_VSIZE = 0x0693825C;
 inline constexpr uint32_t TEXT_PAD = TEXT_MAP - TEXT_VSIZE;
@@ -50,7 +50,7 @@ inline constexpr uint32_t GETPROC_RVA = 0x0693BCB0;
 inline constexpr uint64_t PAYLOAD_COUNT = static_cast<uint64_t>(UNWIND_COUNT);
 
 inline constexpr uint32_t TLS_RVAS[4] = { 0x00751C40, 0x064F3B90, 0x064F3FE0, 0x00751C50 };
-inline constexpr uint8_t TEXT_HEAD[32] = { 0x49, 0x89, 0xC0, 0x48, 0x8B, 0x4C, 0x24, 0x20, 0x48, 0x8B, 0x54, 0x24, 0x28, 0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x31, 0xED, 0xE8, 0x0F, 0x00, 0x00 };
+inline constexpr uint8_t TEXT_HEAD[32] = { 0x0E, 0x12, 0x82, 0x1F, 0x12, 0xCE, 0x95, 0xE5, 0xAF, 0xDC, 0xF9, 0x2A, 0x2E, 0x96, 0xBD, 0x7D, 0x18, 0xE1, 0xA0, 0xEB, 0x49, 0xB6, 0xBC, 0x30, 0xC1, 0x59, 0x65, 0xD5, 0x76, 0xCB, 0xAD, 0x95 };
 inline constexpr uint8_t PNG_EXPECTED[7] = { 0x44, 0x8B, 0x6D, 0xAF, 0x45, 0x0B, 0xEA };
 inline constexpr uint8_t PNG_REPLACEMENT[7] = { 0x41, 0xBD, 0x07, 0x00, 0x00, 0x00, 0x90 };
 inline constexpr uint8_t LUA_EXPECTED[10] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xDA, 0x48 };
