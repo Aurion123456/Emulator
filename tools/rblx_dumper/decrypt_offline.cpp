@@ -3529,10 +3529,25 @@ int main(int argc, char* argv[]) {
 
     resolve_pe_imports(uc, st, kDllBase, dll_pe.image);
     resolve_pe_imports(uc, st, kExeBase, exe_pe.image);
-    if (const std::uint32_t rsp_trap_rva = find_aob_rva(
-            dll_pe.image, {0x48, 0x83, 0xEC, 0x18, 0xEB, -1, 0x9C, 0x48, 0x81, 0x24, 0x24, 0xFF, 0xFE, 0xFF, 0xFF, 0x9D})) {
-        const std::uint8_t nops[4] = {0x90, 0x90, 0x90, 0x90};
-        uc_mem_write(uc, kDllBase + rsp_trap_rva, nops, sizeof(nops));
+    {
+        // Dynamically neutralize all `sub rsp, imm8/imm32; jmp short` anti-tamper traps before `pushfq; and [rsp], ~0x100; popfq`
+        static constexpr std::uint8_t kTfAnchor[10] = {0x9C, 0x48, 0x81, 0x24, 0x24, 0xFF, 0xFE, 0xFF, 0xFF, 0x9D};
+        static constexpr std::uint8_t kNops[7] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+        std::uint32_t patched_traps = 0;
+        const auto& img = dll_pe.image;
+        for (std::size_t p = 9; p + sizeof(kTfAnchor) <= img.size(); ++p) {
+            if (std::memcmp(img.data() + p, kTfAnchor, sizeof(kTfAnchor)) != 0) continue;
+            if (img[p - 6] == 0x48 && img[p - 5] == 0x83 && img[p - 4] == 0xEC && img[p - 2] == 0xEB) {
+                uc_mem_write(uc, kDllBase + p - 6, kNops, 4);
+                ++patched_traps;
+            } else if (img[p - 9] == 0x48 && img[p - 8] == 0x81 && img[p - 7] == 0xEC && img[p - 2] == 0xEB) {
+                uc_mem_write(uc, kDllBase + p - 9, kNops, 7);
+                ++patched_traps;
+            }
+        }
+        if (patched_traps > 0) {
+            std::cout << "[+] Patched " << patched_traps << " dynamic RSP anti-tamper trap(s).\n";
+        }
     }
 
     uc_hook h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h10 = 0, h11 = 0, h12 = 0;
