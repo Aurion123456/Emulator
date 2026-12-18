@@ -3529,6 +3529,11 @@ int main(int argc, char* argv[]) {
 
     resolve_pe_imports(uc, st, kDllBase, dll_pe.image);
     resolve_pe_imports(uc, st, kExeBase, exe_pe.image);
+    if (const std::uint32_t rsp_trap_rva = find_aob_rva(
+            dll_pe.image, {0x48, 0x83, 0xEC, 0x18, 0xEB, -1, 0x9C, 0x48, 0x81, 0x24, 0x24, 0xFF, 0xFE, 0xFF, 0xFF, 0x9D})) {
+        const std::uint8_t nops[4] = {0x90, 0x90, 0x90, 0x90};
+        uc_mem_write(uc, kDllBase + rsp_trap_rva, nops, sizeof(nops));
+    }
 
     uc_hook h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h10 = 0, h11 = 0, h12 = 0;
     auto b85_chk = +[](uc_engine* u, std::uint64_t addr, std::uint32_t, void* ud) {
