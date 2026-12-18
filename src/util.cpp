@@ -55,7 +55,8 @@ bool wr(uint8_t* dst, const uint8_t* src, size_t len, DWORD prot) {
 }
 
 bool wr_zero(uint8_t* dst, size_t len, DWORD prot) {
-    if (!dst || len == 0) return false;
+    if (len == 0) return true;
+    if (!dst) return false;
     size_t done = 0;
     while (done < len) {
         uint8_t* at = dst + done;

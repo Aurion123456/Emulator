@@ -99,6 +99,7 @@ void test_util() {
     CHECK(util::wr_zero(mem + 123, 8, PAGE_READONLY));
     for (int i = 0; i < 8; ++i)
         CHECK(mem[123 + i] == 0);
+    CHECK(util::wr_zero(mem, 0, PAGE_READONLY));
     CHECK(util::jmp_rel(mem + 0x1000, mem + 0x10000, PAGE_EXECUTE_READ));
     CHECK(mem[0x1000] == 0xE9);
     CHECK(util::cfg(mem));
