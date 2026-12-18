@@ -534,11 +534,13 @@ bool init() {
 
     uint64_t tok = 0;
     if (!image::token(tok)) return fail("FAIL token", 0xE00C);
-    if (config::mux_write()) {
-        if (!util::poke(base + profile::MUX_RVA, reinterpret_cast<const uint8_t*>(&tok), sizeof(tok))) {
-            return fail("FAIL mux", 0xE011);
+    if constexpr (profile::MUX_RVA != 0) {
+        if (config::mux_write()) {
+            if (!util::poke(base + profile::MUX_RVA, reinterpret_cast<const uint8_t*>(&tok), sizeof(tok))) {
+                return fail("FAIL mux", 0xE011);
+            }
+            detlog::trace("ok mux");
         }
-        detlog::trace("ok mux");
     }
 
     auto* table = reinterpret_cast<PRUNTIME_FUNCTION>(base + profile::UNWIND_RVA);
