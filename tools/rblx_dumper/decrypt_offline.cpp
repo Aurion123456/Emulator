@@ -659,7 +659,8 @@ static void hook_stub_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*
                 std::string fname = m;
                 if (fname.find('.') == std::string::npos) fname += ".dll";
                 if (fs::exists(fs::path(sys_dir) / fname) ||
-                    (!st->raw_dir.empty() && fs::exists(fs::path(st->raw_dir) / fname))) {
+                    (!st->raw_dir.empty() && fs::exists(fs::path(st->raw_dir) / fname)) ||
+                    m == "webview2loader.dll" || fname == "webview2loader.dll") {
                     std::uint64_t nb = st->next_sys_base;
                     st->next_sys_base += 0x100000ULL;
                     build_fake_sys_dll(uc, *st, nb, fname.c_str());
@@ -4001,7 +4002,7 @@ int main(int argc, char* argv[]) {
                     break;
                 }
             }
-            if (iat_start == 0) {
+            {
                 const std::uint32_t t_limit = std::min<std::uint32_t>(text_end, static_cast<std::uint32_t>(out_bytes.size()));
                 for (std::uint32_t p = text_rva; p + 6 <= t_limit; ++p) {
                     if (out_bytes[p] == 0xFF && (out_bytes[p + 1] == 0x15 || out_bytes[p + 1] == 0x25)) {
@@ -4112,7 +4113,7 @@ int main(int argc, char* argv[]) {
                             const std::uint64_t fault_arg = is_gp_iat ? (kExeBase + cs_it->second) : token;
                             run_kued_va(kued_rva, fault_arg, ret_site,
                                         is_gp_iat ? 0ULL : 8ULL,
-                                        is_gp_iat ? 0xFFFFFFFFFFFFFFFFULL : 0ULL);
+                                        is_gp_iat ? 0xFFFFFFFFFFFFFFFFULL : token);
                             std::uint64_t new_slot = 0, new_rip = 0, reg_rip = 0;
                             uc_mem_read(uc, kExeBase + slot_rva, &new_slot, 8);
                             uc_mem_read(uc, ravasp + 0xF8, &new_rip, 8);
