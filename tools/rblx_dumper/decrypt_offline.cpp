@@ -229,7 +229,8 @@ static bool dispatch_dll_seh(uc_engine* uc,
                              const EmuState& st,
                              std::uint64_t fault_rip,
                              std::uint32_t ex_code,
-                             std::uint64_t& out_resume_rip) {
+                             std::uint64_t& out_resume_rip,
+                             bool run_filter = false) {
     if (!st.dll_mapped || st.dll_mapped->size() < sizeof(IMAGE_DOS_HEADER)) return false;
     const auto& img = *st.dll_mapped;
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img.data());
@@ -335,6 +336,38 @@ static bool dispatch_dll_seh(uc_engine* uc,
                             (frame_reg == 5 && cur_rbp >= kStackBase && cur_rbp < kStackBase + 0x100000ULL)
                                 ? (cur_rbp - frame_off)
                                 : cur_rsp;
+                        const std::uint64_t est_frame = target_rsp;
+                        if (run_filter && h > 1) {
+                            uc_context* fctx = nullptr;
+                            uc_context_alloc(uc, &fctx);
+                            uc_context_save(uc, fctx);
+                            const std::uint64_t ep_va = kStackBase + 0x98000ULL;
+                            const std::uint64_t er_va = kStackBase + 0x98100ULL;
+                            const std::uint64_t cx_va = kStackBase + 0x98200ULL;
+                            std::uint8_t er[0x98]{};
+                            *reinterpret_cast<std::uint32_t*>(er + 0x00) = ex_code;
+                            *reinterpret_cast<std::uint64_t*>(er + 0x10) = fault_rip;
+                            std::uint8_t cx[0x4D0]{};
+                            *reinterpret_cast<std::uint32_t*>(cx + 0x30) = 0x10001FU;
+                            *reinterpret_cast<std::uint64_t*>(cx + 0xF8) = fault_rip;
+                            const std::uint64_t ep[2] = {er_va, cx_va};
+                            uc_mem_write(uc, er_va, er, sizeof(er));
+                            uc_mem_write(uc, cx_va, cx, sizeof(cx));
+                            uc_mem_write(uc, ep_va, ep, sizeof(ep));
+                            const std::uint64_t f_rsp = kStackBase + 0x98FF8ULL;
+                            uc_mem_write(uc, f_rsp, &kRetStop, 8);
+                            uc_reg_write(uc, UC_X86_REG_RCX, &ep_va);
+                            uc_reg_write(uc, UC_X86_REG_RDX, &est_frame);
+                            uc_reg_write(uc, UC_X86_REG_RSP, &f_rsp);
+                            uc_emu_start(uc, kDllBase + h, kRetStop, 50000ULL, 10000);
+                            std::uint64_t fres = 0;
+                            uc_reg_read(uc, UC_X86_REG_RAX, &fres);
+                            uc_context_restore(uc, fctx);
+                            uc_context_free(fctx);
+                            const std::uint64_t teb_b = kTebBase;
+                            uc_reg_write(uc, UC_X86_REG_GS_BASE, &teb_b);
+                            if (static_cast<std::int32_t>(fres) != 1) continue;
+                        }
                         uc_reg_write(uc, UC_X86_REG_RSP, &target_rsp);
                         uc_reg_write(uc, UC_X86_REG_RBP, &cur_rbp);
                         uc_reg_write(uc, UC_X86_REG_RAX, &ex64);
@@ -2668,7 +2701,7 @@ static bool call_emu(uc_engine* uc, EmuState& st, std::uint64_t target, std::uin
                         cur = kDllBase + st.dll_int1_dst;
                         std::cout << "[INT1-SEH] rip=0x" << std::hex << cur_rip << " -> resume=0x" << cur << std::dec << "\n";
                     } else if (cur_rip >= kDllBase && cur_rip < kDllBase + st.dll_image_size &&
-                               dispatch_dll_seh(uc, st, cur_rip, 0x80000004U, seh_resume)) {
+                               dispatch_dll_seh(uc, st, cur_rip, 0x80000004U, seh_resume, true)) {
                         cur = seh_resume;
                         std::cout << "[INT1-SEH] rip=0x" << std::hex << cur_rip << " -> resume=0x" << cur << std::dec << "\n";
                     } else {
@@ -2796,8 +2829,9 @@ static std::uint32_t rebuild_idata_from_map(
     if (export_map.empty() || img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
 
     std::uint32_t iat_start = 0, iat_end = 0;
-    const std::uint32_t scan_hi = std::min<std::uint32_t>(static_cast<std::uint32_t>(img.size()), text_end + 0x20000U);
-    for (std::uint32_t rva = text_end; rva + 8 <= scan_hi; rva += 8) {
+    const std::uint32_t scan_lo = (text_end + 7U) & ~7U;
+    const std::uint32_t scan_hi = std::min<std::uint32_t>(static_cast<std::uint32_t>(img.size()), scan_lo + 0x20000U);
+    for (std::uint32_t rva = scan_lo; rva + 8 <= scan_hi; rva += 8) {
         std::uint64_t v = 0;
         std::memcpy(&v, img.data() + rva, 8);
         if (export_map.find(v) != export_map.end()) {
@@ -3364,6 +3398,11 @@ int main(int argc, char* argv[]) {
     st.dll_int1_dst = find_aob_rva(dll_pe.image, {0xC7, 0x45, 0xF8, -1, -1, -1, -1, 0x44, 0x8B, 0x55, 0xF8, 0xE9});
     st.dll_b85_r10_rva = find_aob_rva(dll_pe.image, {0x45, 0x84, 0xD2, 0x74, -1, 0x9C, 0x48, 0x81, 0x24, 0x24, 0xFF, 0xFE, 0xFF, 0xFF, 0x9D});
     st.dll_b85_r11_rva = find_aob_rva(dll_pe.image, {0x45, 0x84, 0xDB, 0x66, 0x0F, 0x6F, 0x85});
+    if (st.dll_b85_r11_rva == 0) {
+        st.dll_b85_r11_rva = find_aob_rva(dll_pe.image, {
+            0x45, 0x84, 0xDB, 0x74, -1, 0xC7, 0x85, -1, -1, -1, -1, -1, -1, -1, -1,
+            0x8B, 0x8D, -1, -1, -1, -1, 0x66, 0x41, 0xB8});
+    }
     std::cout << "[*] Hyperion AOBs: int3_dst=0x" << std::hex << st.dll_int3_seh_dst
               << " ss_dst=0x" << st.dll_ss_int3_dst
               << " int1=0x" << st.dll_int1_src << "->0x" << st.dll_int1_dst
@@ -3614,7 +3653,8 @@ int main(int argc, char* argv[]) {
                     }),
                     &dt, 1, 0);
 
-        auto run_kued_va = [&](std::uint32_t kued_rva, std::uint64_t fault_va, std::uint64_t ret_site) {
+        auto run_kued_va = [&](std::uint32_t kued_rva, std::uint64_t fault_va, std::uint64_t ret_site,
+                               std::uint64_t ex_info0 = 8ULL, std::uint64_t ex_info1 = 0ULL) {
             if (!dt.orig_pages.empty()) {
                 for (const auto& kv : dt.orig_pages) {
                     uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
@@ -3632,7 +3672,8 @@ int main(int argc, char* argv[]) {
             uc_mem_write(uc, ravasp, a2.data(), a2.size());
             uc_mem_write(uc, ravasp + 0x4D0, stk_hdr, sizeof(stk_hdr));
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fault_va;
-            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = fault_va;
+            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = ex_info0;
+            *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = (ex_info1 == ~0ULL - 1ULL) ? fault_va : ex_info1;
             uc_mem_write(uc, ravasp + 0x4F0, a1.data(), a1.size());
             const std::uint64_t frame[5] = {fault_va, 0x33, 0x10202, kStackBase + 0x90000ULL, 0x2B};
             uc_mem_write(uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
@@ -3659,7 +3700,7 @@ int main(int argc, char* argv[]) {
             }
         };
         auto run_kued = [&](std::uint32_t kued_rva, std::uint32_t rva) {
-            run_kued_va(kued_rva, kExeBase + rva, 0);
+            run_kued_va(kued_rva, kExeBase + rva, 0, 8ULL, ~0ULL - 1ULL);
         };
 
         // Locate .text section in RobloxPlayerBeta.exe
@@ -3719,18 +3760,18 @@ int main(int argc, char* argv[]) {
         st.out_text_rva = text_rva;
         st.out_text_end = text_end;
 
-        std::uint32_t probe_rva = 0;
+        std::vector<std::uint32_t> probe_rvas;
         std::size_t before_enc = 0, total_pages = 0;
         for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
             ++total_pages;
             if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) {
                 ++before_enc;
-                if (probe_rva == 0) probe_rva = rva;
+                if (probe_rvas.size() < 4) probe_rvas.push_back(rva);
             }
         }
 
         std::uint32_t kued_rva = 0;
-        if (probe_rva != 0) {
+        for (std::uint32_t probe_rva : probe_rvas) {
             std::uint8_t orig_probe[0x1000]{};
             std::memcpy(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe));
             for (std::uint32_t cand : kued_cands) {
@@ -3740,6 +3781,7 @@ int main(int argc, char* argv[]) {
                     break;
                 }
             }
+            if (kued_rva != 0) break;
         }
 
         if (kued_rva == 0) {
@@ -3952,15 +3994,31 @@ int main(int argc, char* argv[]) {
             for (std::uint32_t rva = rdata_rva; rva + 8 <= scan_hi; rva += 8) {
                 std::uint64_t v = 0;
                 std::memcpy(&v, out_bytes.data() + rva, 8);
-                if (v >= 0x7FF000000000ULL) {
+                if (st.va_to_export.find(v) != st.va_to_export.end()) {
                     if (iat_start == 0) iat_start = rva;
                     iat_end = rva + 8;
                 } else if (iat_start != 0 && rva - iat_end > 0x2000U) {
                     break;
                 }
             }
+            if (iat_start == 0) {
+                const std::uint32_t t_limit = std::min<std::uint32_t>(text_end, static_cast<std::uint32_t>(out_bytes.size()));
+                for (std::uint32_t p = text_rva; p + 6 <= t_limit; ++p) {
+                    if (out_bytes[p] == 0xFF && (out_bytes[p + 1] == 0x15 || out_bytes[p + 1] == 0x25)) {
+                        std::int32_t disp = 0;
+                        std::memcpy(&disp, out_bytes.data() + p + 2, 4);
+                        const std::int64_t target = static_cast<std::int64_t>(p) + 6 + disp;
+                        if (target >= static_cast<std::int64_t>(rdata_rva) &&
+                            target < static_cast<std::int64_t>(rdata_rva + 0x8000U) &&
+                            (target & 7) == 0) {
+                            const std::uint32_t srva = static_cast<std::uint32_t>(target);
+                            if (iat_start == 0 || srva < iat_start) iat_start = srva;
+                            if (srva + 8 > iat_end) iat_end = srva + 8;
+                        }
+                    }
+                }
+            }
             if (iat_start != 0 && iat_end > iat_start) {
-                iat_start = (iat_start >= 0x100U) ? ((iat_start - 0x100U) & ~0xFFFU) : iat_start;
                 std::vector<std::uint32_t> lazy_slots;
                 for (std::uint32_t rva = iat_start; rva + 8 <= iat_end; rva += 8) {
                     std::uint64_t v = 0;
@@ -4006,8 +4064,7 @@ int main(int argc, char* argv[]) {
                     st.lazy_iat_mode = true;
 
                     auto is_valid_api = [&](std::uint64_t v) {
-                        return v >= 0x7FF000000000ULL &&
-                               !(v >= kDllBase && v < kDllBase + dll_pe.size_of_image);
+                        return st.va_to_export.find(v) != st.va_to_export.end();
                     };
 
                     // Snapshot kStackBase, kTebBase, kPebBase, and writable sections of RobloxPlayerBeta.dll
@@ -4051,7 +4108,11 @@ int main(int argc, char* argv[]) {
                                     uc_mem_write(uc, rw.va, rw.data.data(), rw.data.size());
                                 }
                             }
-                            run_kued_va(kued_rva, token, ret_site);
+                            const bool is_gp_iat = (token >= 0x100000ULL && cs_it != call_sites.end());
+                            const std::uint64_t fault_arg = is_gp_iat ? (kExeBase + cs_it->second) : token;
+                            run_kued_va(kued_rva, fault_arg, ret_site,
+                                        is_gp_iat ? 0ULL : 8ULL,
+                                        is_gp_iat ? 0xFFFFFFFFFFFFFFFFULL : 0ULL);
                             std::uint64_t new_slot = 0, new_rip = 0, reg_rip = 0;
                             uc_mem_read(uc, kExeBase + slot_rva, &new_slot, 8);
                             uc_mem_read(uc, ravasp + 0xF8, &new_rip, 8);
