@@ -6,11 +6,11 @@
 
 namespace profile {
 
-inline constexpr const char* CLIENT_VERSION = "unknown";
+inline constexpr const char* CLIENT_VERSION = "43c2aca1168645f1";
 inline constexpr const char* CLIENT_BUILD = "0.751.0.7511594";
 inline constexpr const char* SOURCE_SHA256 = "19eac8f830837a0f9cd2b966131bf9e59309b68c784d3bd69616d23228e815ff";
 inline constexpr const char* TRAP_PAYLOAD_SHA256 = "19eac8f830837a0f9cd2b966131bf9e59309b68c784d3bd69616d23228e815ff";
-inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "98d38617d5b19c061edac5846c0ef04fad874af36754dc93847eddd6bf5f8ec9";
+inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "fd44fcc0a45ac326948abf9ac5b9739b989f5e5c1939f9f73ef272f4dc2f939a";
 inline constexpr const char* PAYLOAD_ARCHIVE = "payload.zst";
 
 inline constexpr bool PROTECTED_SERVICES_VERIFIED = false;
@@ -20,13 +20,13 @@ inline constexpr bool CHALLENGE_CONSTANTS_VERIFIED = false;
 inline constexpr bool ORIGINAL_HOST_HEADERS_VERIFIED = false;
 inline constexpr bool RUNTIME_VERIFIED = false;
 
-inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0997C000;
+inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0997E000;
 inline constexpr uint32_t IMAGE_SIZE = 0x09975000;
 inline constexpr uint32_t ORIGINAL_ENTRY = 0x09973004;
 inline constexpr uint32_t IMAGE_TIMESTAMP = 0x1B3F138A;
 inline constexpr uint32_t TEXT_RVA = 0x00001000;
-inline constexpr uint32_t TEXT_MAP = 0x0693825C;
-inline constexpr uint32_t PAYLOAD_TEXT = 0x0693825C;
+inline constexpr uint32_t TEXT_MAP = 0x06939000;
+inline constexpr uint32_t PAYLOAD_TEXT = 0x06939000;
 inline constexpr uint32_t PROFILE_PAD_BYTES = 0x00000200;
 inline constexpr uint32_t UNWIND_RVA = 0x09454000;
 inline constexpr uint32_t UNWIND_COUNT = 0x00042CA9;
@@ -39,7 +39,7 @@ inline constexpr uint32_t RAW_TASKSCHEDULER = 0x0939D8E8;
 inline constexpr uint32_t HEARTBEAT_NAME = 0x00000000;
 inline constexpr uint32_t JOB_START = 0x000000C8;
 inline constexpr uint32_t HEARTBEAT_NAME_OFFSET = 0x00000018;
-inline constexpr uint32_t RESTORED_ENTRY = 0x064F4390;
+inline constexpr uint32_t RESTORED_ENTRY = 0x064F421C;
 inline constexpr uint32_t WATERMARK_ENTRY = 0x064F4390;
 inline constexpr uint32_t TEXT_VSIZE = 0x0693825C;
 inline constexpr uint32_t TEXT_PAD = TEXT_MAP - TEXT_VSIZE;
