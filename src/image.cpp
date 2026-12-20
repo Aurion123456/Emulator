@@ -310,11 +310,14 @@ bool lua(uint8_t* base) {
 
 bool proxy(uint8_t* base) {
     if (!base) return false;
-    if (profile::PROXY_RVA == 0) return true;
-    uint8_t* at = base + profile::PROXY_RVA;
-    if (*at > 1) return false;
-    uint8_t zero = 0;
-    return util::poke(at, &zero, 1);
+    if constexpr (profile::PROXY_RVA == 0) {
+        return true;
+    } else {
+        uint8_t* at = base + profile::PROXY_RVA;
+        if (*at > 1) return false;
+        uint8_t zero = 0;
+        return util::poke(at, &zero, 1);
+    }
 }
 
 bool token(uint64_t& out) {

@@ -1,6 +1,6 @@
 pro emu yes or no
 
-credit to Nil(nildadev) my boy :3
+credit to Nil(nildadev) my boy :3 and angek(angek0870)
 
 ## Requirements
 
