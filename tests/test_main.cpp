@@ -1,9 +1,11 @@
 #include "config.hpp"
+#include "crypto.hpp"
 #include "detlog.hpp"
 #include "hooks.hpp"
 #include "hwid.hpp"
 #include "image.hpp"
 #include "init.hpp"
+#include "module_trust.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
 #include "services.hpp"
@@ -45,6 +47,7 @@ void test_config() {
     CHECK(config::parse_seed_str(L"main-account", 12, s2) && s2 != 0);
     CHECK(config::parse_seed_str(L"main-account", 12, s3) && s2 == s3);
     CHECK(!config::parse_seed_str(L"   ", 3, s3));
+    CHECK(!config::parse_seed_str(L"bad name!", 9, s3));
 
     config::ConfigValues cfg{};
     config::init_defaults(cfg);
@@ -343,6 +346,71 @@ void test_zstd_payload() {
     ++g_pass;
 }
 
+void test_crypto() {
+    const uint8_t abc[] = "abc";
+    uint8_t digest[32]{};
+    CHECK(crypto::sha256(abc, 3, digest));
+    static const uint8_t kAbcSha256[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
+    CHECK(std::memcmp(digest, kAbcSha256, 32) == 0);
+
+    const uint8_t key[32]{1, 2, 3, 4};
+    uint8_t hmac_a[32]{}, hmac_b[32]{};
+    CHECK(crypto::hmac_sha256(key, sizeof(key), abc, 3, hmac_a));
+    CHECK(crypto::hmac_sha256(key, sizeof(key), abc, 3, hmac_b));
+    CHECK(std::memcmp(hmac_a, hmac_b, 32) == 0);
+
+    uint8_t nonce[12]{};
+    CHECK(crypto::random_bytes(nonce, sizeof(nonce)));
+    const uint8_t aad[] = "header";
+    const uint8_t plain[] = "payload-body";
+    uint8_t cipher[sizeof(plain)]{};
+    uint8_t recovered[sizeof(plain)]{};
+    uint8_t tag[16]{};
+    CHECK(crypto::aes_gcm_encrypt(key, sizeof(key), nonce, sizeof(nonce), aad, sizeof(aad) - 1, plain,
+                                  sizeof(plain) - 1, cipher, tag));
+    CHECK(crypto::aes_gcm_decrypt(key, sizeof(key), nonce, sizeof(nonce), aad, sizeof(aad) - 1, cipher,
+                                  sizeof(plain) - 1, tag, recovered));
+    CHECK(std::memcmp(recovered, plain, sizeof(plain) - 1) == 0);
+
+    BCRYPT_KEY_HANDLE priv_a = nullptr, priv_b = nullptr;
+    std::vector<uint8_t> pub_a, pub_b;
+    CHECK(crypto::p256_key_pair(&priv_a, pub_a));
+    CHECK(crypto::p256_key_pair(&priv_b, pub_b));
+    uint8_t secret_a[32]{}, secret_b[32]{};
+    CHECK(crypto::p256_shared_secret(priv_a, pub_b.data(), pub_b.size(), secret_a));
+    CHECK(crypto::p256_shared_secret(priv_b, pub_a.data(), pub_a.size(), secret_b));
+    CHECK(std::memcmp(secret_a, secret_b, 32) == 0);
+    crypto::p256_free(priv_a);
+    crypto::p256_free(priv_b);
+    ++g_pass;
+}
+
+void test_module_trust() {
+    module_trust::reset();
+    CHECK(module_trust::claimed() == 0);
+    CHECK(module_trust::try_claim(3));
+    CHECK(module_trust::claimed() == 3);
+    CHECK(!module_trust::try_claim(6));
+    CHECK(module_trust::try_claim(5));
+    CHECK(module_trust::claimed() == 8);
+    CHECK(!module_trust::try_claim(1));
+    module_trust::reset();
+
+    wchar_t text[129]{};
+    for (int i = 0; i < 64; ++i) text[i] = L'a';
+    text[64] = L',';
+    for (int i = 0; i < 64; ++i) text[65 + i] = L'b';
+    uint8_t pins[module_trust::MAX_SLOTS][32]{};
+    size_t count = 0;
+    CHECK(module_trust::parse_pins(text, 129, pins, module_trust::MAX_SLOTS, count));
+    CHECK(count == 2);
+    CHECK(pins[0][0] == 0xAA && pins[1][0] == 0xBB);
+    CHECK(!module_trust::parse_pins(L"abc", 3, pins, module_trust::MAX_SLOTS, count));
+    ++g_pass;
+}
+
 } // namespace
 
 int main() {
@@ -355,6 +423,8 @@ int main() {
     test_violation();
     test_init_scan();
     test_zstd_payload();
+    test_crypto();
+    test_module_trust();
     std::printf("C++ tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -3,6 +3,7 @@
 #include "hooks.hpp"
 #include "image.hpp"
 #include "init.hpp"
+#include "module_trust.hpp"
 #include "services.hpp"
 #include "state.hpp"
 #include "win.hpp"
@@ -38,6 +39,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         break;
     }
     case DLL_PROCESS_DETACH:
+        module_trust::stop();
         hooks::hook_out();
         detlog::det_close();
         services::remove();

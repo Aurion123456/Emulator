@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "module_trust.hpp"
 #include "state.hpp"
 #include "util.hpp"
 #include "win.hpp"
@@ -41,6 +42,7 @@ std::atomic<bool> g_has_seed{false};
 std::atomic<uint32_t> g_hwid_seed{0};
 std::atomic<bool> g_ini_loaded{false};
 wchar_t g_module_dll[1024] = L"module.dll";
+wchar_t g_module_pins[1024] = L"";
 wchar_t g_self_dll_name[260] = L"";
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
@@ -140,11 +142,50 @@ bool reg_bool(const wchar_t* value, bool& out) {
     return false;
 }
 
+bool reg_str(const wchar_t* value, wchar_t* out, size_t cap, size_t& out_len) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Emu4080", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD bytes = static_cast<DWORD>(cap * sizeof(wchar_t));
+    LSTATUS ok = RegQueryValueExW(key, value, nullptr, nullptr, reinterpret_cast<BYTE*>(out), &bytes);
+    RegCloseKey(key);
+    if (ok != ERROR_SUCCESS || bytes < sizeof(wchar_t)) return false;
+    out_len = bytes / sizeof(wchar_t);
+    if (out_len > 0 && out[out_len - 1] == L'\0') --out_len;
+    out[out_len] = L'\0';
+    return out_len > 0;
+}
+
+bool valid_profile_w(const wchar_t* buf, size_t len) {
+    if (len == 0 || len > 32) return false;
+    for (size_t i = 0; i < len; ++i) {
+        wchar_t c = buf[i];
+        bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                  (c >= L'0' && c <= L'9') || c == L'.' || c == L'_' || c == L'+' || c == L'-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 void set_module_dll_w(ConfigValues& out, const wchar_t* val, size_t len) {
     trim_wide(val, len);
     if (len == 0 || len >= 1024) return;
+    for (size_t i = 0; i < len; ++i) {
+        if (val[i] < L' ') return;
+    }
     std::memcpy(out.module_dll, val, len * sizeof(wchar_t));
     out.module_dll[len] = L'\0';
+}
+
+void set_module_pins_w(ConfigValues& out, const wchar_t* val, size_t len) {
+    trim_wide(val, len);
+    if (len == 0 || len >= 1024) return;
+    uint8_t parsed[module_trust::MAX_SLOTS][32]{};
+    size_t count = 0;
+    if (!module_trust::parse_pins(val, len, parsed, module_trust::MAX_SLOTS, count) || count == 0) return;
+    std::memcpy(out.module_sha256, val, len * sizeof(wchar_t));
+    out.module_sha256[len] = L'\0';
 }
 
 void apply_seed_w(ConfigValues& out, const wchar_t* val, size_t len) {
@@ -191,6 +232,8 @@ void apply_ini_kv(ConfigValues& out, const char* key, size_t klen, const char* v
 
     if (a_ieq(key, klen, "module_dll")) {
         set_module_dll_w(out, wval, static_cast<size_t>(wlen));
+    } else if (a_ieq(key, klen, "module_sha256")) {
+        set_module_pins_w(out, wval, static_cast<size_t>(wlen));
     } else if (a_ieq(key, klen, "hwid_seed")) {
         apply_seed_w(out, wval, static_cast<size_t>(wlen));
     }
@@ -278,10 +321,19 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
         if (env_bool(k.env, val)) set_bit(v.bits, k.mask, val);
     }
 
+    wchar_t rbuf[1024]{};
+    size_t rlen = 0;
+    if (reg_str(L"ModuleSha256", rbuf, 1024, rlen)) {
+        set_module_pins_w(v, rbuf, rlen);
+    }
+
     wchar_t ebuf[1024]{};
     size_t elen = 0;
     if (env_str(L"EMU_MODULE_DLL", ebuf, 1024, elen)) {
         set_module_dll_w(v, ebuf, elen);
+    }
+    if (env_str(L"EMU_MODULE_SHA256", ebuf, 1024, elen)) {
+        set_module_pins_w(v, ebuf, elen);
     }
     if (env_str(L"EMU_HWID_SEED", ebuf, 260, elen)) {
         apply_seed_w(v, ebuf, elen);
@@ -304,6 +356,7 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     std::memcpy(g_module_dll, v.module_dll, sizeof(g_module_dll));
+    std::memcpy(g_module_pins, v.module_sha256, sizeof(g_module_pins));
     g_has_seed.store(v.has_hwid_seed, std::memory_order_release);
     g_hwid_seed.store(v.hwid_seed, std::memory_order_release);
     g_ini_loaded.store(v.ini_loaded, std::memory_order_release);
@@ -324,6 +377,7 @@ void init_defaults(ConfigValues& out) {
     out.ini_loaded = false;
     std::memset(out.module_dll, 0, sizeof(out.module_dll));
     std::memcpy(out.module_dll, MODULE_DLL, sizeof(MODULE_DLL));
+    std::memset(out.module_sha256, 0, sizeof(out.module_sha256));
 }
 
 bool parse_bool_str(const wchar_t* buf, size_t len, bool& out) {
@@ -367,6 +421,8 @@ bool parse_seed_str(const wchar_t* buf, size_t len, uint32_t& out) {
             return true;
         }
     }
+
+    if (!valid_profile_w(buf, len)) return false;
 
     uint64_t hash = 0xcbf29ce484222325ULL;
     constexpr const char TAG[] = "emu-4080-profile-v1";
@@ -472,6 +528,9 @@ bool win_crash_dialog() {
 }
 const wchar_t* module_dll() {
     return g_module_dll;
+}
+const wchar_t* module_pins() {
+    return g_module_pins;
 }
 const wchar_t* self_dll_name() {
     return g_self_dll_name;

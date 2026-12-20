@@ -4,6 +4,7 @@
 #include "emu_control.hpp"
 #include "hooks.hpp"
 #include "hwid.hpp"
+#include "module_trust.hpp"
 #include "image.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
@@ -182,6 +183,21 @@ DWORD WINAPI lod(LPVOID) {
         return 0;
     }
 
+    if (!module_trust::try_claim(static_cast<uint32_t>(existing.size()))) {
+        detlog::fatal("LODR FAIL slot cap");
+        detlog::set_module_status("slot_full", ERROR_TOO_MANY_MODULES);
+        detlog::write_status("OK", 0, "module slot cap reached");
+        return 0;
+    }
+    for (const auto& p : existing) {
+        if (!module_trust::allowed(p.c_str())) {
+            detlog::fatal_fmt("LODR FAIL pin rejected %ls", p.c_str());
+            detlog::set_module_status("rejected", ERROR_ACCESS_DENIED);
+            detlog::write_status("FAILED", ERROR_ACCESS_DENIED, "module pin rejected");
+            return 0;
+        }
+    }
+
     Sleep(5000);
 
     size_t loaded_cnt = 0;
@@ -193,6 +209,7 @@ DWORD WINAPI lod(LPVOID) {
             continue;
         }
         detlog::trace_fmt("lod: module=%p", mod);
+        module_trust::watch(mod, p.c_str());
         if (!emu_control::attach(mod)) {
             detlog::trace_fmt("lod: module=%p has no %s export", mod, orion::emu_api::ATTACH_EXPORT);
         }

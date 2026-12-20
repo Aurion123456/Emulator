@@ -35,6 +35,7 @@ struct ConfigValues {
     bool has_hwid_seed = false;
     uint32_t hwid_seed = 0;
     wchar_t module_dll[1024]{};
+    wchar_t module_sha256[1024]{};
     bool ini_loaded = false;
 };
 
@@ -54,6 +55,7 @@ bool multi_instance();
 bool iat_clean();
 bool win_crash_dialog();
 const wchar_t* module_dll();
+const wchar_t* module_pins();
 const wchar_t* self_dll_name();
 bool has_hwid_seed();
 uint32_t hwid_seed();

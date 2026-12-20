@@ -13,6 +13,8 @@ LIBS = kernel32.lib user32.lib advapi32.lib bcrypt.lib iphlpapi.lib ws2_32.lib
 
 HEADERS = \
 	include\zstd.hpp \
+	include\crypto.hpp \
+	include\module_trust.hpp \
 	include\config.hpp \
 	include\detlog.hpp \
 	include\emu_control.hpp \
@@ -31,6 +33,8 @@ HEADERS = \
 
 CORE_OBJS = \
 	$(OBJ_DIR)\zstd.obj \
+	$(OBJ_DIR)\crypto.obj \
+	$(OBJ_DIR)\module_trust.obj \
 	$(OBJ_DIR)\config.obj \
 	$(OBJ_DIR)\detlog.obj \
 	$(OBJ_DIR)\emu_control.obj \
