@@ -296,6 +296,17 @@ void test_probes() {
     CHECK(probes::wrapper_for("Thread32First") != 0);
     CHECK(probes::wrapper_for("NtGetNextThread") != 0);
     CHECK(probes::wrapper_for("SymGetModuleBase64") != 0);
+    CHECK(probes::wrapper_for("SymGetModuleBase") != 0);
+    CHECK(probes::wrapper_for("SymGetLineFromAddr") != 0);
+    CHECK(probes::wrapper_for("SymGetSymFromAddr") != 0);
+    CHECK(probes::wrapper_for("StackWalk64") != 0);
+    CHECK(probes::wrapper_for("GetModuleFileNameExW") != 0);
+    CHECK(probes::wrapper_for("GetModuleBaseNameW") != 0);
+    CHECK(probes::wrapper_for("OpenThread") != 0);
+    CHECK(probes::wrapper_for("GetThreadDescription") != 0);
+    CHECK(probes::wrapper_for("LoadLibraryW") != 0);
+    CHECK(probes::wrapper_for("LoadLibraryExA") != 0);
+    CHECK(probes::wrapper_for("LdrLoadDll") != 0);
     CHECK(probes::wrapper_for("ZwQueryInformationProcess") != 0);
     CHECK(probes::wrapper_for("RegQueryValueExA") != 0);
     CHECK(probes::wrapper_for("RegQueryValueExW") != 0);

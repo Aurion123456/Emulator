@@ -84,11 +84,25 @@ using ModFileAFn = DWORD(WINAPI*)(HMODULE, LPSTR, DWORD);
 using MappedFileWFn = DWORD(WINAPI*)(HANDLE, LPVOID, LPWSTR, DWORD);
 using ModInfoFn = BOOL(WINAPI*)(HANDLE, HMODULE, PVOID, DWORD);
 using ModBaseAFn = DWORD(WINAPI*)(HANDLE, HMODULE, LPSTR, DWORD);
+using ModBaseWFn = DWORD(WINAPI*)(HANDLE, HMODULE, LPWSTR, DWORD);
+using ModFileExWFn = DWORD(WINAPI*)(HANDLE, HMODULE, LPWSTR, DWORD);
+using ModFileExAFn = DWORD(WINAPI*)(HANDLE, HMODULE, LPSTR, DWORD);
+using OpenThreadFn = HANDLE(WINAPI*)(DWORD, BOOL, DWORD);
 using Thr32Fn = BOOL(WINAPI*)(HANDLE, LPTHREADENTRY32);
 using Tick32Fn = DWORD(WINAPI*)();
 using SymModBaseFn = DWORD64(WINAPI*)(HANDLE, DWORD64);
+using SymModBase32Fn = DWORD(WINAPI*)(HANDLE, DWORD);
 using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PVOID);
 using SymFuncTblFn = PVOID(WINAPI*)(HANDLE, DWORD64);
+using SymLineFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD, PVOID);
+using SymSymFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PVOID);
+using StackWalk64Fn = BOOL(WINAPI*)(DWORD, HANDLE, HANDLE, PVOID, PVOID, PVOID, PVOID, PVOID, PVOID);
+using GetThreadDescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+using LoadLibAFn = HMODULE(WINAPI*)(LPCSTR);
+using LoadLibWFn = HMODULE(WINAPI*)(LPCWSTR);
+using LoadLibExAFn = HMODULE(WINAPI*)(LPCSTR, HANDLE, DWORD);
+using LoadLibExWFn = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
+using LdrLoadDllFn = NTSTATUS(NTAPI*)(PWSTR, PULONG, PVOID, PHANDLE);
 
 struct NtAnsiString {
     USHORT Length;
@@ -186,12 +200,26 @@ std::atomic<void*> g_mfa{nullptr};
 std::atomic<void*> g_mapfw{nullptr};
 std::atomic<void*> g_modinfo{nullptr};
 std::atomic<void*> g_modbasea{nullptr};
+std::atomic<void*> g_modbasew{nullptr};
+std::atomic<void*> g_modexw{nullptr};
+std::atomic<void*> g_modexa{nullptr};
+std::atomic<void*> g_openthread{nullptr};
 std::atomic<void*> g_thr32f{nullptr};
 std::atomic<void*> g_thr32n{nullptr};
 std::atomic<void*> g_tick32{nullptr};
 std::atomic<void*> g_sym_base{nullptr};
+std::atomic<void*> g_sym_base32{nullptr};
 std::atomic<void*> g_sym_addr{nullptr};
 std::atomic<void*> g_sym_tbl{nullptr};
+std::atomic<void*> g_sym_line{nullptr};
+std::atomic<void*> g_sym_sym{nullptr};
+std::atomic<void*> g_stack_walk{nullptr};
+std::atomic<void*> g_thread_desc{nullptr};
+std::atomic<void*> g_load_lib_a{nullptr};
+std::atomic<void*> g_load_lib_w{nullptr};
+std::atomic<void*> g_load_lib_ex_a{nullptr};
+std::atomic<void*> g_load_lib_ex_w{nullptr};
+std::atomic<void*> g_ldr_load_dll{nullptr};
 
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
@@ -1289,6 +1317,105 @@ DWORD WINAPI mod_base_a(HANDLE process, HMODULE mod, LPSTR buf, DWORD size) {
     return fn ? fn(process, mod, buf, size) : 0;
 }
 
+DWORD WINAPI mod_base_w(HANDLE process, HMODULE mod, LPWSTR buf, DWORD size) {
+    if (config::stealth() && is_self_proc(process) && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<ModBaseWFn>(g_modbasew.load(std::memory_order_acquire));
+    return fn ? fn(process, mod, buf, size) : 0;
+}
+
+DWORD WINAPI mod_file_ex_w(HANDLE process, HMODULE mod, LPWSTR buf, DWORD size) {
+    if (config::stealth() && is_self_proc(process) && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<ModFileExWFn>(g_modexw.load(std::memory_order_acquire));
+    return fn ? fn(process, mod, buf, size) : 0;
+}
+
+DWORD WINAPI mod_file_ex_a(HANDLE process, HMODULE mod, LPSTR buf, DWORD size) {
+    if (config::stealth() && is_self_proc(process) && state::is_hidden_base(reinterpret_cast<uintptr_t>(mod))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    auto fn = reinterpret_cast<ModFileExAFn>(g_modexa.load(std::memory_order_acquire));
+    return fn ? fn(process, mod, buf, size) : 0;
+}
+
+HANDLE WINAPI open_thread(DWORD access, BOOL inherit, DWORD tid) {
+    if (config::stealth() && state::is_hidden_tid(tid)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<OpenThreadFn>(g_openthread.load(std::memory_order_acquire));
+    return fn ? fn(access, inherit, tid) : nullptr;
+}
+
+HRESULT WINAPI get_thread_desc(HANDLE thread, PWSTR* desc) {
+    if (config::stealth() && state::is_hidden_tid(GetThreadId(thread))) {
+        if (desc) *desc = nullptr;
+        return S_OK;
+    }
+    auto fn = reinterpret_cast<GetThreadDescFn>(g_thread_desc.load(std::memory_order_acquire));
+    return fn ? fn(thread, desc) : E_FAIL;
+}
+
+HMODULE WINAPI load_lib_a(LPCSTR name) {
+    if (config::stealth() && self_name_a(name)) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<LoadLibAFn>(g_load_lib_a.load(std::memory_order_acquire));
+    return fn ? fn(name) : nullptr;
+}
+
+HMODULE WINAPI load_lib_w(LPCWSTR name) {
+    if (config::stealth() && self_name_w(name)) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<LoadLibWFn>(g_load_lib_w.load(std::memory_order_acquire));
+    return fn ? fn(name) : nullptr;
+}
+
+HMODULE WINAPI load_lib_ex_a(LPCSTR name, HANDLE file, DWORD flags) {
+    if (config::stealth() && self_name_a(name)) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<LoadLibExAFn>(g_load_lib_ex_a.load(std::memory_order_acquire));
+    return fn ? fn(name, file, flags) : nullptr;
+}
+
+HMODULE WINAPI load_lib_ex_w(LPCWSTR name, HANDLE file, DWORD flags) {
+    if (config::stealth() && self_name_w(name)) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<LoadLibExWFn>(g_load_lib_ex_w.load(std::memory_order_acquire));
+    return fn ? fn(name, file, flags) : nullptr;
+}
+
+NTSTATUS WINAPI ldr_load_dll(PWSTR path, PULONG flags, PVOID name_raw, PHANDLE out) {
+    if (config::stealth() && name_raw) {
+        const auto* u = static_cast<const NtUnicodeString*>(name_raw);
+        if (u->Buffer && u->Length >= 2) {
+            wchar_t wbuf[260]{};
+            size_t n = std::min<size_t>(u->Length / sizeof(wchar_t), 259);
+            std::memcpy(wbuf, u->Buffer, n * sizeof(wchar_t));
+            wbuf[n] = L'\0';
+            if (self_name_w(wbuf)) {
+                if (out) *out = nullptr;
+                return static_cast<NTSTATUS>(0xC0000135L); // STATUS_DLL_NOT_FOUND
+            }
+        }
+    }
+    auto fn = reinterpret_cast<LdrLoadDllFn>(g_ldr_load_dll.load(std::memory_order_acquire));
+    return fn ? fn(path, flags, name_raw, out) : static_cast<NTSTATUS>(0xC0000135L);
+}
+
 BOOL WINAPI thr32_first(HANDLE snap_h, LPTHREADENTRY32 te) {
     auto first_fn = reinterpret_cast<Thr32Fn>(g_thr32f.load(std::memory_order_acquire));
     auto next_fn = reinterpret_cast<Thr32Fn>(g_thr32n.load(std::memory_order_acquire));
@@ -1387,6 +1514,56 @@ DWORD64 WINAPI sym_mod_base(HANDLE process, DWORD64 addr) {
     }
     auto fn = reinterpret_cast<SymModBaseFn>(g_sym_base.load(std::memory_order_acquire));
     return fn ? fn(process, addr) : 0;
+}
+
+DWORD WINAPI sym_mod_base32(HANDLE process, DWORD addr) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(static_cast<uintptr_t>(addr))) {
+        return 0;
+    }
+    auto fn = reinterpret_cast<SymModBase32Fn>(g_sym_base32.load(std::memory_order_acquire));
+    return fn ? fn(process, addr) : 0;
+}
+
+BOOL WINAPI sym_line(HANDLE process, DWORD64 addr, PDWORD disp, PVOID line) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(static_cast<uintptr_t>(addr))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<SymLineFn>(g_sym_line.load(std::memory_order_acquire));
+    return fn ? fn(process, addr, disp, line) : FALSE;
+}
+
+BOOL WINAPI sym_sym(HANDLE process, DWORD64 addr, PDWORD64 disp, PVOID symbol) {
+    if (config::stealth() && is_self_proc(process) && is_hidden_addr(static_cast<uintptr_t>(addr))) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<SymSymFn>(g_sym_sym.load(std::memory_order_acquire));
+    return fn ? fn(process, addr, disp, symbol) : FALSE;
+}
+
+struct StackFramePrefix {
+    DWORD64 pc;
+    WORD pc_seg;
+    DWORD pc_mode;
+};
+
+// Walk past any frame that lives inside a hidden module so dbghelp callers
+// never see one of our addresses in the trace.
+BOOL WINAPI stack_walk64(DWORD machine, HANDLE process, HANDLE thread, PVOID frame, PVOID ctx, PVOID read,
+                         PVOID fta, PVOID gmb, PVOID trans) {
+    auto fn = reinterpret_cast<StackWalk64Fn>(g_stack_walk.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    BOOL r = fn(machine, process, thread, frame, ctx, read, fta, gmb, trans);
+    if (!config::stealth() || !frame || !is_self_proc(process)) return r;
+    int skipped = 0;
+    while (r && skipped < 64) {
+        const auto* f = static_cast<const StackFramePrefix*>(frame);
+        if (!is_hidden_addr(static_cast<uintptr_t>(f->pc))) break;
+        r = fn(machine, process, thread, frame, ctx, read, fta, gmb, trans);
+        ++skipped;
+    }
+    return r;
 }
 
 BOOL WINAPI sym_from_addr(HANDLE process, DWORD64 addr, PDWORD64 disp, PVOID symbol) {
@@ -1581,12 +1758,31 @@ bool hook(const char* name, void* real, void** out) {
         {"GetModuleInformation", g_modinfo, reinterpret_cast<void*>(&mod_info)},
         {"K32GetModuleBaseNameA", g_modbasea, reinterpret_cast<void*>(&mod_base_a)},
         {"GetModuleBaseNameA", g_modbasea, reinterpret_cast<void*>(&mod_base_a)},
+        {"K32GetModuleBaseNameW", g_modbasew, reinterpret_cast<void*>(&mod_base_w)},
+        {"GetModuleBaseNameW", g_modbasew, reinterpret_cast<void*>(&mod_base_w)},
+        {"K32GetModuleFileNameExW", g_modexw, reinterpret_cast<void*>(&mod_file_ex_w)},
+        {"GetModuleFileNameExW", g_modexw, reinterpret_cast<void*>(&mod_file_ex_w)},
+        {"K32GetModuleFileNameExA", g_modexa, reinterpret_cast<void*>(&mod_file_ex_a)},
+        {"GetModuleFileNameExA", g_modexa, reinterpret_cast<void*>(&mod_file_ex_a)},
+        {"OpenThread", g_openthread, reinterpret_cast<void*>(&open_thread)},
+        {"GetThreadDescription", g_thread_desc, reinterpret_cast<void*>(&get_thread_desc)},
+        {"LoadLibraryA", g_load_lib_a, reinterpret_cast<void*>(&load_lib_a)},
+        {"LoadLibraryW", g_load_lib_w, reinterpret_cast<void*>(&load_lib_w)},
+        {"LoadLibraryExA", g_load_lib_ex_a, reinterpret_cast<void*>(&load_lib_ex_a)},
+        {"LoadLibraryExW", g_load_lib_ex_w, reinterpret_cast<void*>(&load_lib_ex_w)},
+        {"LdrLoadDll", g_ldr_load_dll, reinterpret_cast<void*>(&ldr_load_dll)},
         {"Thread32First", g_thr32f, reinterpret_cast<void*>(&thr32_first)},
         {"Thread32Next", g_thr32n, reinterpret_cast<void*>(&thr32_next)},
         {"GetTickCount", g_tick32, reinterpret_cast<void*>(&tick32)},
         {"SymGetModuleBase64", g_sym_base, reinterpret_cast<void*>(&sym_mod_base)},
+        {"SymGetModuleBase", g_sym_base32, reinterpret_cast<void*>(&sym_mod_base32)},
+        {"SymGetLineFromAddr", g_sym_line, reinterpret_cast<void*>(&sym_line)},
+        {"SymGetLineFromAddr64", g_sym_line, reinterpret_cast<void*>(&sym_line)},
+        {"SymGetSymFromAddr", g_sym_sym, reinterpret_cast<void*>(&sym_sym)},
+        {"SymGetSymFromAddr64", g_sym_sym, reinterpret_cast<void*>(&sym_sym)},
         {"SymFromAddr", g_sym_addr, reinterpret_cast<void*>(&sym_from_addr)},
         {"SymFunctionTableAccess64", g_sym_tbl, reinterpret_cast<void*>(&sym_func_tbl)},
+        {"StackWalk64", g_stack_walk, reinterpret_cast<void*>(&stack_walk64)},
     };
     for (auto& e : table) {
         if (std::strcmp(name, e.sym) == 0) {
@@ -1697,12 +1893,31 @@ uintptr_t wrapper_for(const char* symbol) {
         {"GetModuleInformation", reinterpret_cast<void*>(&mod_info)},
         {"K32GetModuleBaseNameA", reinterpret_cast<void*>(&mod_base_a)},
         {"GetModuleBaseNameA", reinterpret_cast<void*>(&mod_base_a)},
+        {"K32GetModuleBaseNameW", reinterpret_cast<void*>(&mod_base_w)},
+        {"GetModuleBaseNameW", reinterpret_cast<void*>(&mod_base_w)},
+        {"K32GetModuleFileNameExW", reinterpret_cast<void*>(&mod_file_ex_w)},
+        {"GetModuleFileNameExW", reinterpret_cast<void*>(&mod_file_ex_w)},
+        {"K32GetModuleFileNameExA", reinterpret_cast<void*>(&mod_file_ex_a)},
+        {"GetModuleFileNameExA", reinterpret_cast<void*>(&mod_file_ex_a)},
+        {"OpenThread", reinterpret_cast<void*>(&open_thread)},
+        {"GetThreadDescription", reinterpret_cast<void*>(&get_thread_desc)},
+        {"LoadLibraryA", reinterpret_cast<void*>(&load_lib_a)},
+        {"LoadLibraryW", reinterpret_cast<void*>(&load_lib_w)},
+        {"LoadLibraryExA", reinterpret_cast<void*>(&load_lib_ex_a)},
+        {"LoadLibraryExW", reinterpret_cast<void*>(&load_lib_ex_w)},
+        {"LdrLoadDll", reinterpret_cast<void*>(&ldr_load_dll)},
         {"Thread32First", reinterpret_cast<void*>(&thr32_first)},
         {"Thread32Next", reinterpret_cast<void*>(&thr32_next)},
         {"GetTickCount", reinterpret_cast<void*>(&tick32)},
         {"SymGetModuleBase64", reinterpret_cast<void*>(&sym_mod_base)},
+        {"SymGetModuleBase", reinterpret_cast<void*>(&sym_mod_base32)},
+        {"SymGetLineFromAddr", reinterpret_cast<void*>(&sym_line)},
+        {"SymGetLineFromAddr64", reinterpret_cast<void*>(&sym_line)},
+        {"SymGetSymFromAddr", reinterpret_cast<void*>(&sym_sym)},
+        {"SymGetSymFromAddr64", reinterpret_cast<void*>(&sym_sym)},
         {"SymFromAddr", reinterpret_cast<void*>(&sym_from_addr)},
         {"SymFunctionTableAccess64", reinterpret_cast<void*>(&sym_func_tbl)},
+        {"StackWalk64", reinterpret_cast<void*>(&stack_walk64)},
     };
     for (const auto& e : table) {
         if (std::strcmp(symbol, e.sym) == 0) {
