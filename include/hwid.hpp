@@ -30,5 +30,8 @@ void adapter_mac(uint32_t seed_val, uint32_t if_index, uint8_t* out, size_t len)
 uint32_t guid_salt_w(const wchar_t* name);
 // Rewrites SMBIOS type 1 UUID plus type 1/2/3 serial strings in place.
 void spoof_smbios(uint8_t* buf, size_t len, uint32_t seed_val);
+// Builds a coherent 128-byte base EDID block (plus cleared extension blocks)
+// matching the seeded monitor profile.
+void spoof_edid(uint8_t* buf, size_t len, uint32_t seed_val, uint32_t idx);
 
 } // namespace hwid

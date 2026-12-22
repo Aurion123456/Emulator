@@ -58,7 +58,17 @@ using EnumAdapterByPrefFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, UINT, const
 using CreateDxgiFn = HRESULT(WINAPI*)(const void*, void**);
 using CreateDxgi1Fn = HRESULT(WINAPI*)(const void*, void**);
 using CreateDxgi2Fn = HRESULT(WINAPI*)(UINT, const void*, void**);
+using DispConfigGetDevInfoFn = LONG(WINAPI*)(void*);
+using GetIfEntryFn = DWORD(WINAPI*)(PMIB_IFROW);
+using GetIfTableFn = DWORD(WINAPI*)(PMIB_IFTABLE, PULONG, BOOL);
+using GetIfEntry2Fn = ULONG(WINAPI*)(PMIB_IF_ROW2);
+using GetIfTable2Fn = ULONG(WINAPI*)(PMIB_IF_TABLE2*);
 
+std::atomic<void*> g_dc_get_dev_info{nullptr};
+std::atomic<void*> g_if_entry{nullptr};
+std::atomic<void*> g_if_table{nullptr};
+std::atomic<void*> g_if_entry2{nullptr};
+std::atomic<void*> g_if_table2{nullptr};
 std::atomic<void*> g_reg_qexa{nullptr};
 std::atomic<void*> g_reg_qexw{nullptr};
 std::atomic<void*> g_reg_getw{nullptr};
@@ -540,6 +550,56 @@ ULONG WINAPI hook_adapters_info(PIP_ADAPTER_INFO buf, PULONG size) {
     return st;
 }
 
+void spoof_mib_if_row(MIB_IFROW* row) {
+    if (!row || !config::rand_hwid()) return;
+    uint32_t n = std::min<uint32_t>(row->dwPhysAddrLen, MAXLEN_PHYSADDR);
+    if (n == 0 || n > sizeof(row->bPhysAddr)) return;
+    fill_mac(state::seed(), row->dwIndex, row->bPhysAddr, n);
+}
+
+void spoof_mib_if_row2(MIB_IF_ROW2* row) {
+    if (!row || !config::rand_hwid()) return;
+    uint32_t n = std::min<uint32_t>(row->PhysicalAddressLength, IF_MAX_PHYS_ADDRESS_LENGTH);
+    if (n == 0) return;
+    fill_mac(state::seed(), row->InterfaceIndex, row->PhysicalAddress, n);
+    std::memcpy(row->PermanentPhysicalAddress, row->PhysicalAddress, n);
+}
+
+DWORD WINAPI hook_if_entry(PMIB_IFROW row) {
+    auto fn = reinterpret_cast<GetIfEntryFn>(g_if_entry.load(std::memory_order_acquire));
+    DWORD st = fn ? fn(row) : ERROR_INVALID_FUNCTION;
+    if (st == NO_ERROR) spoof_mib_if_row(row);
+    return st;
+}
+
+DWORD WINAPI hook_if_table(PMIB_IFTABLE table, PULONG size, BOOL order) {
+    auto fn = reinterpret_cast<GetIfTableFn>(g_if_table.load(std::memory_order_acquire));
+    DWORD st = fn ? fn(table, size, order) : ERROR_INVALID_FUNCTION;
+    if (st == NO_ERROR && config::rand_hwid() && table && size && *size >= sizeof(DWORD)) {
+        uint32_t count = std::min<uint32_t>(table->dwNumEntries, 4096);
+        for (uint32_t i = 0; i < count; ++i) spoof_mib_if_row(&table->table[i]);
+    }
+    return st;
+}
+
+ULONG WINAPI hook_if_entry2(PMIB_IF_ROW2 row) {
+    auto fn = reinterpret_cast<GetIfEntry2Fn>(g_if_entry2.load(std::memory_order_acquire));
+    ULONG st = fn ? fn(row) : static_cast<ULONG>(ERROR_INVALID_FUNCTION);
+    if (st == NO_ERROR) spoof_mib_if_row2(row);
+    return st;
+}
+
+ULONG WINAPI hook_if_table2(PMIB_IF_TABLE2* out) {
+    auto fn = reinterpret_cast<GetIfTable2Fn>(g_if_table2.load(std::memory_order_acquire));
+    ULONG st = fn ? fn(out) : static_cast<ULONG>(ERROR_INVALID_FUNCTION);
+    if (st == NO_ERROR && config::rand_hwid() && out && *out) {
+        PMIB_IF_TABLE2 tbl = *out;
+        uint32_t count = std::min<uint32_t>(tbl->NumEntries, 4096);
+        for (uint32_t i = 0; i < count; ++i) spoof_mib_if_row2(&tbl->Table[i]);
+    }
+    return st;
+}
+
 BOOL WINAPI hook_vol_info(LPCWSTR root, LPWSTR vol_name, DWORD vol_len, LPDWORD serial, LPDWORD max_len, LPDWORD flags,
                           LPWSTR fs_name, DWORD fs_len) {
     void* real = g_vol_info.load(std::memory_order_acquire);
@@ -935,42 +995,135 @@ void build_adapter_strings_w(uint32_t idx, wchar_t* dev_str, size_t str_cap, wch
     }
 }
 
-void build_monitor_strings_w(uint32_t idx, wchar_t* dev_str, size_t str_cap, wchar_t* dev_id, size_t id_cap,
-                             wchar_t* dev_key, size_t key_cap) {
+struct MonitorProfile {
+    char mfg[4]{};
+    char model[16]{};
+    char serial[11]{};
+    uint16_t code = 0;
+    uint16_t mfg_id = 0;
+    uint32_t serial_num = 0;
+};
+
+MonitorProfile monitor_profile_for(uint32_t seed_val, uint32_t idx) {
     static constexpr const char* kMfg[] = {"DEL", "GSM", "BNQ", "AOC", "AUS", "SAM"};
-    uint32_t s = state::seed() ^ SALT_MON ^ (idx * 0x9E3779B9u);
+    uint32_t s = seed_val ^ SALT_MON ^ (idx * 0x9E3779B9u);
     util::xors(s);
     const char* mfg = kMfg[s % 6];
-    uint32_t code = (s >> 8) & 0xFFFFu;
-    char serial[11]{};
-    fill_alnum(reinterpret_cast<uint8_t*>(serial), 10, state::seed(), SALT_MON ^ idx ^ 0x51u);
-    serial[10] = 0;
-    char model[16]{};
+    MonitorProfile p{};
+    for (size_t i = 0; i < 3; ++i) p.mfg[i] = mfg[i];
+    p.code = static_cast<uint16_t>((s >> 8) & 0xFFFFu);
+    fill_alnum(reinterpret_cast<uint8_t*>(p.serial), 10, seed_val, SALT_MON ^ idx ^ 0x51u);
+    p.serial[10] = 0;
     size_t mp = 0;
-    for (const char* q = mfg; *q; ++q) model[mp++] = *q;
+    for (const char* q = mfg; *q; ++q) p.model[mp++] = *q;
     static constexpr char kHexA[] = "0123456789ABCDEF";
-    model[mp++] = kHexA[(code >> 12) & 15u];
-    model[mp++] = kHexA[(code >> 8) & 15u];
-    model[mp++] = kHexA[(code >> 4) & 15u];
-    model[mp++] = kHexA[code & 15u];
-    model[mp] = 0;
+    p.model[mp++] = kHexA[(p.code >> 12) & 15u];
+    p.model[mp++] = kHexA[(p.code >> 8) & 15u];
+    p.model[mp++] = kHexA[(p.code >> 4) & 15u];
+    p.model[mp++] = kHexA[p.code & 15u];
+    p.model[mp] = 0;
+    p.mfg_id = static_cast<uint16_t>(((p.mfg[0] - 'A' + 1) << 10) | ((p.mfg[1] - 'A' + 1) << 5) |
+                                     (p.mfg[2] - 'A' + 1));
+    uint32_t sn = seed_val ^ SALT_MON ^ (idx * 0x85EBCA6Bu) ^ 0xA5A55A5Au;
+    util::xors(sn);
+    p.serial_num = sn ? sn : 1u;
+    return p;
+}
+
+bool looks_like_edid(const uint8_t* p, size_t n) {
+    static constexpr uint8_t kHead[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    return p && n >= 128 && std::memcmp(p, kHead, sizeof(kHead)) == 0;
+}
+
+void write_edid_text(uint8_t* d, uint8_t tag, const char* text) {
+    if (!d) return;
+    std::memset(d, 0, 18);
+    d[3] = tag;
+    size_t n = 0;
+    if (text) {
+        while (text[n] != '\0' && n < 13) {
+            d[5 + n] = static_cast<uint8_t>(text[n]);
+            ++n;
+        }
+    }
+    if (n < 13) d[5 + n] = 0x0A;
+    for (size_t i = n + 1; i < 13; ++i) d[5 + i] = 0x20;
+}
+
+void build_edid_impl(uint8_t* data, size_t len, uint32_t seed_val, uint32_t idx) {
+    if (!data || len < 128) return;
+    MonitorProfile p = monitor_profile_for(seed_val, idx);
+    std::memset(data, 0, len);
+    static constexpr uint8_t kHead[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    std::memcpy(data, kHead, sizeof(kHead));
+    data[8] = static_cast<uint8_t>(p.mfg_id >> 8);
+    data[9] = static_cast<uint8_t>(p.mfg_id & 0xFF);
+    data[10] = static_cast<uint8_t>(p.code & 0xFF);
+    data[11] = static_cast<uint8_t>(p.code >> 8);
+    for (size_t i = 0; i < 4; ++i) data[12 + i] = static_cast<uint8_t>(p.serial_num >> (i * 8));
+    data[16] = static_cast<uint8_t>(1 + ((seed_val >> 4) % 52));
+    data[17] = static_cast<uint8_t>(30 + ((seed_val >> 9) % 10));
+    data[18] = 1;
+    data[19] = 3;
+    data[20] = 0x80;
+    data[21] = 52;
+    data[22] = 32;
+    data[23] = 0x78;
+    data[24] = 0x0A;
+    data[25] = 0xEE;
+    for (size_t i = 38; i < 54; i += 2) {
+        data[i] = 0x01;
+        data[i + 1] = 0x01;
+    }
+    write_edid_text(data + 54, 0xFC, p.model);
+    write_edid_text(data + 72, 0xFF, p.serial);
+    uint8_t* range = data + 90;
+    range[3] = 0xFD;
+    range[5] = 50;
+    range[6] = 75;
+    range[7] = 30;
+    range[8] = 83;
+    range[9] = 0x11;
+    range[10] = 0x00;
+    data[108 + 3] = 0x10;
+    data[126] = 0;
+    uint8_t sum = 0;
+    for (size_t i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + data[i]);
+    data[127] = static_cast<uint8_t>(0u - sum);
+}
+
+bool is_edid_value_w(const wchar_t* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    return (name[0] == L'E' || name[0] == L'e') && (name[1] == L'D' || name[1] == L'd') &&
+           (name[2] == L'I' || name[2] == L'i') && (name[3] == L'D' || name[3] == L'd') && name[4] == L'\0';
+}
+
+bool is_edid_value_a(const char* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    return (name[0] == 'E' || name[0] == 'e') && (name[1] == 'D' || name[1] == 'd') &&
+           (name[2] == 'I' || name[2] == 'i') && (name[3] == 'D' || name[3] == 'd') && name[4] == '\0';
+}
+
+void build_monitor_strings_w(uint32_t idx, wchar_t* dev_str, size_t str_cap, wchar_t* dev_id, size_t id_cap,
+                             wchar_t* dev_key, size_t key_cap) {
+    MonitorProfile p = monitor_profile_for(state::seed(), idx);
     if (dev_str && str_cap) {
         zero_w(dev_str, str_cap);
         w_cat_ascii(dev_str, 0, str_cap, "Generic PnP Monitor");
     }
     if (dev_id && id_cap) {
         zero_w(dev_id, id_cap);
-        size_t p = w_cat_ascii(dev_id, 0, id_cap, "MONITOR\\");
-        p = w_cat_ascii(dev_id, p, id_cap, model);
-        p = w_cat_ascii(dev_id, p, id_cap, "\\");
-        w_cat_ascii(dev_id, p, id_cap, serial);
+        size_t pos = w_cat_ascii(dev_id, 0, id_cap, "MONITOR\\");
+        pos = w_cat_ascii(dev_id, pos, id_cap, p.model);
+        pos = w_cat_ascii(dev_id, pos, id_cap, "\\");
+        w_cat_ascii(dev_id, pos, id_cap, p.serial);
     }
     if (dev_key && key_cap) {
         zero_w(dev_key, key_cap);
-        size_t p = w_cat_ascii(dev_key, 0, key_cap, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\");
-        p = w_cat_ascii(dev_key, p, key_cap, model);
-        p = w_cat_ascii(dev_key, p, key_cap, "\\");
-        w_cat_ascii(dev_key, p, key_cap, serial);
+        size_t pos = w_cat_ascii(dev_key, 0, key_cap, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\");
+        pos = w_cat_ascii(dev_key, pos, key_cap, p.model);
+        pos = w_cat_ascii(dev_key, pos, key_cap, "\\");
+        w_cat_ascii(dev_key, pos, key_cap, p.serial);
     }
 }
 
@@ -1019,6 +1172,93 @@ BOOL WINAPI hook_enum_disp_dev_a(LPCSTR device, DWORD num, PDISPLAY_DEVICEA info
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
                 EMU_RETURN_ADDRESS(), SRC_GPU, num, 0, 0);
     return ok;
+}
+
+struct DcHeader {
+    ULONG32 type;
+    ULONG32 size;
+    LUID adapterId;
+    ULONG32 id;
+};
+struct DcTargetName {
+    DcHeader header;
+    ULONG32 flags;
+    ULONG32 outputTechnology;
+    UINT16 edidManufactureId;
+    UINT16 edidProductCodeId;
+    ULONG32 connectorInstance;
+    WCHAR monitorFriendlyDeviceName[64];
+    WCHAR monitorDevicePath[128];
+};
+struct DcAdapterName {
+    DcHeader header;
+    WCHAR adapterDevicePath[128];
+};
+static_assert(sizeof(DcHeader) == 20);
+static_assert(sizeof(DcTargetName) == 420);
+static_assert(sizeof(DcAdapterName) == 276);
+
+constexpr size_t DC_SLOT_COUNT = 16;
+struct DcSlot {
+    std::atomic<uint64_t> key{0};
+};
+DcSlot g_dc_target_slots[DC_SLOT_COUNT];
+DcSlot g_dc_adapter_slots[DC_SLOT_COUNT];
+
+uint32_t dc_slot_index(DcSlot* slots, size_t count, const LUID& luid, uint32_t id) {
+    uint64_t key = (static_cast<uint64_t>(luid.LowPart) << 32) | id;
+    key ^= static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) * 0x9E3779B97F4A7C15ull;
+    if (key == 0) key = 1;
+    for (size_t i = 0; i < count; ++i) {
+        if (slots[i].key.load(std::memory_order_acquire) == key) return static_cast<uint32_t>(i);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t empty = 0;
+        if (slots[i].key.compare_exchange_strong(empty, key, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+            return static_cast<uint32_t>(i);
+        }
+        if (empty == key) return static_cast<uint32_t>(i);
+    }
+    return id % static_cast<uint32_t>(count);
+}
+
+LONG WINAPI hook_dc_get_dev_info(void* info) {
+    auto fn = reinterpret_cast<DispConfigGetDevInfoFn>(g_dc_get_dev_info.load(std::memory_order_acquire));
+    LONG rc = fn ? fn(info) : ERROR_INVALID_PARAMETER;
+    if (config::rand_hwid() && rc == 0 && info) {
+        auto* h = static_cast<DcHeader*>(info);
+        if (h->type == 2 && h->size >= sizeof(DcTargetName)) {
+            uint32_t idx = dc_slot_index(g_dc_target_slots, DC_SLOT_COUNT, h->adapterId, h->id);
+            MonitorProfile p = monitor_profile_for(state::seed(), idx);
+            auto* t = static_cast<DcTargetName*>(info);
+            t->edidManufactureId = p.mfg_id;
+            t->edidProductCodeId = p.code;
+            zero_w(t->monitorFriendlyDeviceName, 64);
+            w_cat_ascii(t->monitorFriendlyDeviceName, 0, 64, p.model);
+            zero_w(t->monitorDevicePath, 128);
+            size_t pos = w_cat(t->monitorDevicePath, 0, 128, L"\\\\?\\DISPLAY#");
+            pos = w_cat_ascii(t->monitorDevicePath, pos, 128, p.model);
+            pos = w_cat(t->monitorDevicePath, pos, 128, L"#");
+            pos = w_cat_ascii(t->monitorDevicePath, pos, 128, p.serial);
+            w_cat(t->monitorDevicePath, pos, 128, L"#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}");
+        } else if (h->type == 4 && h->size >= sizeof(DcAdapterName)) {
+            uint32_t idx = dc_slot_index(g_dc_adapter_slots, DC_SLOT_COUNT, h->adapterId, 0);
+            const GpuProfile& g = kGpus[gpu_choice(idx)];
+            auto* a = static_cast<DcAdapterName*>(info);
+            zero_w(a->adapterDevicePath, 128);
+            size_t pos = w_cat(a->adapterDevicePath, 0, 128, L"\\\\?\\PCI#VEN_");
+            pos = w_cat_hex(a->adapterDevicePath, pos, 128, g.vendor, 4);
+            pos = w_cat_ascii(a->adapterDevicePath, pos, 128, "&DEV_");
+            pos = w_cat_hex(a->adapterDevicePath, pos, 128, g.device, 4);
+            pos = w_cat_ascii(a->adapterDevicePath, pos, 128, "&SUBSYS_");
+            pos = w_cat_hex(a->adapterDevicePath, pos, 128, g.subsys, 8);
+            pos = w_cat_ascii(a->adapterDevicePath, pos, 128, "&REV_");
+            pos = w_cat_hex(a->adapterDevicePath, pos, 128, g.rev, 2);
+            w_cat(a->adapterDevicePath, pos, 128, L"#0#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}");
+        }
+    }
+    return rc;
 }
 
 struct DxgiAdapterDescLite {
@@ -1500,8 +1740,12 @@ LSTATUS WINAPI hook_reg_qexa(HKEY key, LPCSTR value, LPDWORD reserved, LPDWORD k
     void* real = g_reg_qexa.load(std::memory_order_acquire);
     LSTATUS st =
         real ? reinterpret_cast<RegQExAFn>(real)(key, value, reserved, kind, data, size) : ERROR_INVALID_FUNCTION;
-    if (config::rand_hwid() && st == 0 && data && size && is_guid_key_a(value)) {
-        spoof_guid_str_a(data, *size, reg_guid_salt_a(value));
+    if (config::rand_hwid() && st == 0 && data && size && *size != 0) {
+        if (is_guid_key_a(value)) {
+            spoof_guid_str_a(data, *size, reg_guid_salt_a(value));
+        } else if (is_edid_value_a(value) && *size >= 128 && *size <= 4096 && looks_like_edid(data, *size)) {
+            build_edid_impl(data, *size, state::seed(), 0);
+        }
     }
     return st;
 }
@@ -1510,8 +1754,12 @@ LSTATUS WINAPI hook_reg_qexw(HKEY key, LPCWSTR value, LPDWORD reserved, LPDWORD 
     void* real = g_reg_qexw.load(std::memory_order_acquire);
     LSTATUS st =
         real ? reinterpret_cast<RegQExWFn>(real)(key, value, reserved, kind, data, size) : ERROR_INVALID_FUNCTION;
-    if (config::rand_hwid() && st == 0 && data && size && is_guid_key_w(value)) {
-        spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, reg_guid_salt_w(value));
+    if (config::rand_hwid() && st == 0 && data && size && *size != 0) {
+        if (is_guid_key_w(value)) {
+            spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, reg_guid_salt_w(value));
+        } else if (is_edid_value_w(value) && *size >= 128 && *size <= 4096 && looks_like_edid(data, *size)) {
+            build_edid_impl(data, *size, state::seed(), 0);
+        }
     }
     return st;
 }
@@ -1525,8 +1773,13 @@ LSTATUS WINAPI hook_reg_getw(HKEY key, LPCWSTR sub_key, LPCWSTR value, DWORD fla
     void* real = g_reg_getw.load(std::memory_order_acquire);
     LSTATUS st =
         real ? reinterpret_cast<RegGetWFn>(real)(key, sub_key, value, flags, kind, data, size) : ERROR_INVALID_FUNCTION;
-    if (config::rand_hwid() && st == 0 && data && size && is_guid_key_w(value)) {
-        spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, reg_guid_salt_w(value));
+    if (config::rand_hwid() && st == 0 && data && size && *size != 0) {
+        auto* bytes = static_cast<uint8_t*>(data);
+        if (is_guid_key_w(value)) {
+            spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, reg_guid_salt_w(value));
+        } else if (is_edid_value_w(value) && *size >= 128 && *size <= 4096 && looks_like_edid(bytes, *size)) {
+            build_edid_impl(bytes, *size, state::seed(), 0);
+        }
     }
     return st;
 }
@@ -1540,8 +1793,13 @@ LSTATUS WINAPI hook_reg_geta(HKEY key, LPCSTR sub_key, LPCSTR value, DWORD flags
     void* real = g_reg_geta.load(std::memory_order_acquire);
     LSTATUS st =
         real ? reinterpret_cast<RegGetAFn>(real)(key, sub_key, value, flags, kind, data, size) : ERROR_INVALID_FUNCTION;
-    if (config::rand_hwid() && st == 0 && data && size && is_guid_key_a(value)) {
-        spoof_guid_str_a(static_cast<uint8_t*>(data), *size, reg_guid_salt_a(value));
+    if (config::rand_hwid() && st == 0 && data && size && *size != 0) {
+        auto* bytes = static_cast<uint8_t*>(data);
+        if (is_guid_key_a(value)) {
+            spoof_guid_str_a(bytes, *size, reg_guid_salt_a(value));
+        } else if (is_edid_value_a(value) && *size >= 128 && *size <= 4096 && looks_like_edid(bytes, *size)) {
+            build_edid_impl(bytes, *size, state::seed(), 0);
+        }
     }
     return st;
 }
@@ -1571,6 +1829,10 @@ uint32_t volume_serial_for(uint32_t seed_val, const wchar_t* root) {
 
 void adapter_mac(uint32_t seed_val, uint32_t if_index, uint8_t* out, size_t len) {
     fill_mac(seed_val, if_index, out, len);
+}
+
+void spoof_edid(uint8_t* buf, size_t len, uint32_t seed_val, uint32_t idx) {
+    build_edid_impl(buf, len, seed_val, idx);
 }
 
 uint32_t guid_salt_w(const wchar_t* name) {
@@ -1745,6 +2007,26 @@ uintptr_t wrap_import(const char* symbol, uintptr_t real) {
     if (std::strcmp(symbol, "CreateDXGIFactory2") == 0) {
         set_once(g_create_dxgi2, real);
         return reinterpret_cast<uintptr_t>(&hook_create_dxgi2);
+    }
+    if (std::strcmp(symbol, "DisplayConfigGetDeviceInfo") == 0) {
+        set_once(g_dc_get_dev_info, real);
+        return reinterpret_cast<uintptr_t>(&hook_dc_get_dev_info);
+    }
+    if (std::strcmp(symbol, "GetIfEntry") == 0) {
+        set_once(g_if_entry, real);
+        return reinterpret_cast<uintptr_t>(&hook_if_entry);
+    }
+    if (std::strcmp(symbol, "GetIfTable") == 0) {
+        set_once(g_if_table, real);
+        return reinterpret_cast<uintptr_t>(&hook_if_table);
+    }
+    if (std::strcmp(symbol, "GetIfEntry2") == 0) {
+        set_once(g_if_entry2, real);
+        return reinterpret_cast<uintptr_t>(&hook_if_entry2);
+    }
+    if (std::strcmp(symbol, "GetIfTable2") == 0) {
+        set_once(g_if_table2, real);
+        return reinterpret_cast<uintptr_t>(&hook_if_table2);
     }
     if (!config::rand_hwid()) return 0;
     if (std::strcmp(symbol, "GetSystemFirmwareTable") == 0) {

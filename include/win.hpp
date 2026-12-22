@@ -8,9 +8,11 @@
 #endif
 
 #include <winsock2.h>
+#include <ws2ipdef.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <sddl.h>
 #include <tlhelp32.h>
 #include <intrin.h>

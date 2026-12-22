@@ -321,6 +321,98 @@ std::atomic<void*> g_create_file2{nullptr};
 std::atomic<void*> g_nt_querydir{nullptr};
 std::atomic<void*> g_nt_querydir_ex{nullptr};
 
+struct NtTarget {
+    const char* name;
+    std::atomic<void*>* slot;
+    void* wrap;
+};
+
+struct NtSsnEntry {
+    uint32_t ssn = 0;
+    void* wrap = nullptr;
+    uint8_t* relay = nullptr;
+};
+
+constexpr size_t NT_SSN_CAP = 32;
+NtSsnEntry g_nt_ssn[NT_SSN_CAP]{};
+std::atomic<size_t> g_nt_ssn_count{0};
+std::mutex g_nt_ssn_mu;
+
+constexpr uint32_t RAW_STUB_INVALID = 0xFFFFFFFFu;
+
+uint32_t raw_stub_ssn_impl(const uint8_t* p, size_t len) {
+    if (!p || len < 11) return RAW_STUB_INVALID;
+    static constexpr uint8_t kHead[4] = {0x4C, 0x8B, 0xD1, 0xB8};
+    static constexpr uint8_t kTail[3] = {0x0F, 0x05, 0xC3};
+    if (std::memcmp(p, kHead, sizeof(kHead)) != 0 || std::memcmp(p + 8, kTail, sizeof(kTail)) != 0) {
+        return RAW_STUB_INVALID;
+    }
+    uint32_t ssn = 0;
+    std::memcpy(&ssn, p + 4, sizeof(ssn));
+    return ssn;
+}
+
+uint8_t* alloc_relay_page_near(uintptr_t anchor, size_t size) {
+    if (size == 0) return nullptr;
+    SYSTEM_INFO si{};
+    GetNativeSystemInfo(&si);
+    uintptr_t lo = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    uintptr_t hi = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000u;
+    constexpr uintptr_t kSpan = 0x70000000ull;
+
+    uintptr_t min_a = anchor > kSpan ? anchor - kSpan : lo;
+    if (min_a < lo) min_a = lo;
+    uintptr_t max_a = (hi > anchor && hi - anchor > kSpan) ? anchor + kSpan : hi;
+
+    auto align_up = [gran](uintptr_t v) -> uintptr_t {
+        uintptr_t mask = gran - 1;
+        if (v > UINTPTR_MAX - mask) return UINTPTR_MAX;
+        return (v + mask) & ~mask;
+    };
+    auto align_down = [gran](uintptr_t v) -> uintptr_t { return v & ~(gran - 1); };
+
+    auto scan = [&](uintptr_t start, int dir) -> uint8_t* {
+        uintptr_t cur = start;
+        for (int iter = 0; iter < 4096 && cur >= min_a && cur < max_a; ++iter) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi))) break;
+            uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            uintptr_t end = base + mbi.RegionSize;
+            if (end <= base) break;
+            if (mbi.State == MEM_FREE) {
+                uintptr_t want = dir > 0 ? align_up(cur) : align_down(cur);
+                if (want >= min_a && want < max_a && want + size <= end) {
+                    void* p = VirtualAlloc(reinterpret_cast<LPVOID>(want), size, MEM_COMMIT | MEM_RESERVE,
+                                           PAGE_EXECUTE_READWRITE);
+                    if (p) return static_cast<uint8_t*>(p);
+                }
+            }
+            if (dir > 0) {
+                uintptr_t next = align_up(end);
+                if (next <= cur) break;
+                cur = next;
+            } else {
+                if (base <= gran) break;
+                uintptr_t next = align_down(base - gran);
+                if (next >= cur && cur != start) break;
+                cur = next;
+            }
+        }
+        return nullptr;
+    };
+
+    uintptr_t up_start = align_up(anchor + gran);
+    if (up_start > anchor) {
+        if (uint8_t* p = scan(up_start, 1)) return p;
+    }
+    if (anchor > gran) {
+        uintptr_t down_start = align_down(anchor - gran);
+        if (uint8_t* p = scan(down_start, -1)) return p;
+    }
+    return nullptr;
+}
+
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
 std::atomic<uint64_t> g_qpc_prev_real{0};
@@ -2043,6 +2135,26 @@ bool dir_entry_layout(ULONG cls, ULONG& name_len_off, ULONG& name_off) {
         name_len_off = 60;
         name_off = 88;
         return true;
+    case 63: // FileIdExtdBothDirectoryInformation
+        name_len_off = 60;
+        name_off = 114;
+        return true;
+    case 78: // FileId64ExtdDirectoryInformation
+        name_len_off = 60;
+        name_off = 80;
+        return true;
+    case 79: // FileId64ExtdBothDirectoryInformation
+        name_len_off = 60;
+        name_off = 106;
+        return true;
+    case 80: // FileIdAllExtdDirectoryInformation
+        name_len_off = 60;
+        name_off = 96;
+        return true;
+    case 81: // FileIdAllExtdBothDirectoryInformation
+        name_len_off = 60;
+        name_off = 122;
+        return true;
     default:
         return false;
     }
@@ -2306,7 +2418,108 @@ DWORD WINAPI tick32() {
     return r;
 }
 
+const NtTarget* nt_targets(size_t& count) {
+    static const NtTarget kTargets[] = {
+        {"NtQuerySystemInformation", &g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
+        {"NtQueryVirtualMemory", &g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
+        {"NtProtectVirtualMemory", &g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
+        {"NtContinue", &g_ntcont, reinterpret_cast<void*>(&nt_continue)},
+        {"NtSetInformationFile", &g_ntsif, reinterpret_cast<void*>(&nt_sif)},
+        {"NtQueryInformationProcess", &g_ntqip, reinterpret_cast<void*>(&nt_qip)},
+        {"NtQueryInformationThread", &g_ntqit, reinterpret_cast<void*>(&nt_qit)},
+        {"NtQueryObject", &g_ntqo, reinterpret_cast<void*>(&nt_qo)},
+        {"NtGetContextThread", &g_ntgct, reinterpret_cast<void*>(&nt_gct)},
+        {"NtSetInformationThread", &g_ntsit, reinterpret_cast<void*>(&nt_sit)},
+        {"NtOpenSection", &g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
+        {"NtOpenThread", &g_nt_openthread, reinterpret_cast<void*>(&nt_open_thread)},
+        {"NtOpenProcess", &g_nt_openprocess, reinterpret_cast<void*>(&nt_open_process)},
+        {"NtSuspendThread", &g_nt_suspend, reinterpret_cast<void*>(&nt_suspend)},
+        {"NtResumeThread", &g_nt_resume, reinterpret_cast<void*>(&nt_resume)},
+        {"NtSetContextThread", &g_nt_setctx, reinterpret_cast<void*>(&nt_set_ctx)},
+        {"NtReadVirtualMemory", &g_nt_readvm, reinterpret_cast<void*>(&nt_read_vm)},
+        {"NtWriteVirtualMemory", &g_nt_writevm, reinterpret_cast<void*>(&nt_write_vm)},
+        {"NtFreeVirtualMemory", &g_nt_freevm, reinterpret_cast<void*>(&nt_free_vm)},
+        {"NtDuplicateObject", &g_nt_dupobj, reinterpret_cast<void*>(&nt_dup_obj)},
+        {"NtQueryDirectoryFile", &g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
+        {"NtQueryDirectoryFileEx", &g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
+        {"NtGetNextThread", &g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+    };
+    count = sizeof(kTargets) / sizeof(kTargets[0]);
+    return kTargets;
+}
+
+bool ntdll_stub_shape(const uint8_t* addr) {
+    static constexpr uint8_t kHead[16] = {0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0,
+                                          0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01};
+    if (!addr) return false;
+    for (size_t i = 0; i < 16; ++i) {
+        if (i >= 4 && i <= 7) continue;
+        if (addr[i] != kHead[i]) return false;
+    }
+    return true;
+}
+
 } // namespace
+
+size_t populate_nt_ssn_map() {
+    std::lock_guard<std::mutex> lock(g_nt_ssn_mu);
+    size_t existing = g_nt_ssn_count.load(std::memory_order_acquire);
+    if (existing != 0) return existing;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return 0;
+    size_t target_count = 0;
+    const NtTarget* targets = nt_targets(target_count);
+    size_t count = 0;
+    for (size_t ti = 0; ti < target_count && count < NT_SSN_CAP; ++ti) {
+        FARPROC p = GetProcAddress(nt, targets[ti].name);
+        if (!p) continue;
+        const auto* addr = reinterpret_cast<const uint8_t*>(p);
+        if (!ntdll_stub_shape(addr)) continue;
+        uint32_t ssn = 0;
+        std::memcpy(&ssn, addr + 4, sizeof(ssn));
+        bool seen = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (g_nt_ssn[i].ssn == ssn) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        g_nt_ssn[count].ssn = ssn;
+        g_nt_ssn[count].wrap = targets[ti].wrap;
+        g_nt_ssn[count].relay = nullptr;
+        ++count;
+    }
+    g_nt_ssn_count.store(count, std::memory_order_release);
+    return count;
+}
+
+void* nt_wrapper_for_ssn(uint32_t ssn) {
+    size_t count = g_nt_ssn_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count && i < NT_SSN_CAP; ++i) {
+        if (g_nt_ssn[i].ssn == ssn) return g_nt_ssn[i].wrap;
+    }
+    return nullptr;
+}
+
+uint32_t raw_stub_ssn(const uint8_t* bytes, size_t len) {
+    return raw_stub_ssn_impl(bytes, len);
+}
+
+bool dir_entry_layout_for(uint32_t cls, uint32_t& name_len_off, uint32_t& name_off) {
+    ULONG len_off = 0;
+    ULONG off = 0;
+    if (!dir_entry_layout(static_cast<ULONG>(cls), len_off, off)) return false;
+    name_len_off = len_off;
+    name_off = off;
+    return true;
+}
+
+void filter_directory_raw(void* buffer, uint32_t& bytes, uint32_t cls) {
+    ULONG len = bytes;
+    filter_dir_buffer(buffer, len, static_cast<ULONG>(cls));
+    bytes = len;
+}
 
 void filter_modules(void* info, uint32_t len, uintptr_t hidden) {
     constexpr size_t ENTRY = sizeof(RtlProcessModuleInformation);
@@ -2346,45 +2559,17 @@ uint64_t smooth_timing_step(uint64_t prev_real, uint64_t cur_real, uint64_t prev
 bool install_nt_inline() {
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     if (!nt) return false;
-    struct Target {
-        const char* name;
-        std::atomic<void*>& slot;
-        void* wrap;
-    };
-    Target targets[] = {
-        {"NtQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
-        {"NtQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
-        {"NtProtectVirtualMemory", g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
-        {"NtContinue", g_ntcont, reinterpret_cast<void*>(&nt_continue)},
-        {"NtSetInformationFile", g_ntsif, reinterpret_cast<void*>(&nt_sif)},
-        {"NtQueryInformationProcess", g_ntqip, reinterpret_cast<void*>(&nt_qip)},
-        {"NtQueryInformationThread", g_ntqit, reinterpret_cast<void*>(&nt_qit)},
-        {"NtQueryObject", g_ntqo, reinterpret_cast<void*>(&nt_qo)},
-        {"NtGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
-        {"NtSetInformationThread", g_ntsit, reinterpret_cast<void*>(&nt_sit)},
-        {"NtOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
-        {"NtOpenThread", g_nt_openthread, reinterpret_cast<void*>(&nt_open_thread)},
-        {"NtOpenProcess", g_nt_openprocess, reinterpret_cast<void*>(&nt_open_process)},
-        {"NtSuspendThread", g_nt_suspend, reinterpret_cast<void*>(&nt_suspend)},
-        {"NtResumeThread", g_nt_resume, reinterpret_cast<void*>(&nt_resume)},
-        {"NtSetContextThread", g_nt_setctx, reinterpret_cast<void*>(&nt_set_ctx)},
-        {"NtReadVirtualMemory", g_nt_readvm, reinterpret_cast<void*>(&nt_read_vm)},
-        {"NtWriteVirtualMemory", g_nt_writevm, reinterpret_cast<void*>(&nt_write_vm)},
-        {"NtFreeVirtualMemory", g_nt_freevm, reinterpret_cast<void*>(&nt_free_vm)},
-        {"NtDuplicateObject", g_nt_dupobj, reinterpret_cast<void*>(&nt_dup_obj)},
-        {"NtQueryDirectoryFile", g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
-        {"NtQueryDirectoryFileEx", g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
-        {"NtGetNextThread", g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
-    };
+    populate_nt_ssn_map();
+    size_t target_count = 0;
+    const NtTarget* targets = nt_targets(target_count);
     struct Installed {
         uint8_t* addr;
         uint8_t* tramp;
     };
     Installed installed[32]{};
     size_t count = 0;
-    static const uint8_t kStubHead[16] = {0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0,
-                                          0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01};
-    for (auto& t : targets) {
+    for (size_t ti = 0; ti < target_count; ++ti) {
+        const NtTarget& t = targets[ti];
         FARPROC p = GetProcAddress(nt, t.name);
         if (!p) continue;
         auto* addr = reinterpret_cast<uint8_t*>(p);
@@ -2397,15 +2582,7 @@ bool install_nt_inline() {
         }
         if (!tramp) {
             if (count >= 32) continue;
-            bool match = true;
-            for (size_t i = 0; i < 16; ++i) {
-                if (i >= 4 && i <= 7) continue;
-                if (addr[i] != kStubHead[i]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (!match) continue;
+            if (!ntdll_stub_shape(addr)) continue;
             auto* tr = static_cast<uint8_t*>(
                 VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
             if (!tr) continue;
@@ -2442,9 +2619,82 @@ bool install_nt_inline() {
             tramp = tr;
             installed[count++] = {addr, tramp};
         }
-        t.slot.store(tramp, std::memory_order_release);
+        t.slot->store(tramp, std::memory_order_release);
     }
     return count != 0;
+}
+
+size_t install_raw_syscall_guard(uint8_t* base) {
+    if (!base) return 0;
+    if (g_nt_ssn_count.load(std::memory_order_acquire) == 0) populate_nt_ssn_map();
+    size_t ssn_count = g_nt_ssn_count.load(std::memory_order_acquire);
+    if (ssn_count == 0) return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew >= 0x1000) return 0;
+    const auto* nt = win::nt_headers(base);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
+
+    uint8_t* relay = alloc_relay_page_near(reinterpret_cast<uintptr_t>(base), 0x1000);
+    if (!relay) return 0;
+    std::memset(relay, 0x90, 0x1000);
+    for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) {
+        uint8_t* thunk = relay + i * 16;
+        uint64_t wrap = reinterpret_cast<uint64_t>(g_nt_ssn[i].wrap);
+        thunk[0] = 0x48; // mov rax, imm64
+        thunk[1] = 0xB8;
+        std::memcpy(thunk + 2, &wrap, sizeof(wrap));
+        thunk[10] = 0xFF; // jmp rax
+        thunk[11] = 0xE0;
+        thunk[12] = 0x90;
+        thunk[13] = 0x90;
+        thunk[14] = 0x90;
+        thunk[15] = 0x90;
+        g_nt_ssn[i].relay = thunk;
+    }
+    DWORD relay_old = 0;
+    if (!VirtualProtect(relay, 0x1000, PAGE_EXECUTE_READ, &relay_old)) return 0;
+    FlushInstructionCache(GetCurrentProcess(), relay, 0x1000);
+
+    size_t patched = 0;
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    const size_t image_size = nt->OptionalHeader.SizeOfImage;
+    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; ++si, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        size_t span = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (span < 11 || sec->VirtualAddress >= image_size) continue;
+        if (span > image_size - sec->VirtualAddress) span = image_size - sec->VirtualAddress;
+        uint8_t* start = base + sec->VirtualAddress;
+        for (size_t off = 0; off + 11 <= span; ++off) {
+            uint32_t ssn = raw_stub_ssn_impl(start + off, 11);
+            if (ssn == RAW_STUB_INVALID) continue;
+            uint8_t* relay_slot = nullptr;
+            for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) {
+                if (g_nt_ssn[i].ssn == ssn) {
+                    relay_slot = g_nt_ssn[i].relay;
+                    break;
+                }
+            }
+            if (!relay_slot) continue;
+            uint8_t* stub = start + off;
+            intptr_t diff = reinterpret_cast<intptr_t>(relay_slot) - reinterpret_cast<intptr_t>(stub + 5);
+            if (diff < INT32_MIN || diff > INT32_MAX) continue;
+            uintptr_t page = reinterpret_cast<uintptr_t>(stub) & ~uintptr_t(0xFFF);
+            DWORD old = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(page), 0x1000, PAGE_EXECUTE_READWRITE, &old)) continue;
+            uint8_t patch[10];
+            patch[0] = 0xE9;
+            int32_t rel32 = static_cast<int32_t>(diff);
+            std::memcpy(patch + 1, &rel32, sizeof(rel32));
+            std::memset(patch + 5, 0x90, 5);
+            std::memcpy(stub, patch, sizeof(patch));
+            DWORD dummy = 0;
+            VirtualProtect(reinterpret_cast<void*>(page), 0x1000, old, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), stub, sizeof(patch));
+            ++patched;
+            off += 9;
+        }
+    }
+    return patched;
 }
 
 bool nt_install_check(void* gpa_ptr) {

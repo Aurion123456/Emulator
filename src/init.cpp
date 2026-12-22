@@ -602,6 +602,8 @@ bool prep() {
     }
 
     detlog::trace(probes::install_nt_inline() ? "nt inline ok" : "nt inline skip");
+    const size_t raw_stubs = probes::install_raw_syscall_guard(base);
+    if (raw_stubs != 0) detlog::trace_fmt("raw syscall stubs=%llu", static_cast<unsigned long long>(raw_stubs));
     detlog::trace(probes::nt_selftest(base) ? "nt ok" : "nt fail");
     detlog::trace(hwid::selftest(base) ? "hwid ioctl ok" : "hwid ioctl fail");
 

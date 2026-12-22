@@ -228,6 +228,30 @@ void test_hwid_surfaces() {
     CHECK(hwid::wrap_import("RegQueryInfoKeyW", 0) != 0);
     CHECK(hwid::wrap_import("RegQueryInfoKeyA", 0) != 0);
     CHECK(hwid::wrap_import("RegCloseKey", 0) != 0);
+    CHECK(hwid::wrap_import("DisplayConfigGetDeviceInfo", 0) != 0);
+    CHECK(hwid::wrap_import("GetIfEntry", 0) != 0);
+    CHECK(hwid::wrap_import("GetIfTable", 0) != 0);
+    CHECK(hwid::wrap_import("GetIfEntry2", 0) != 0);
+    CHECK(hwid::wrap_import("GetIfTable2", 0) != 0);
+
+    // EDID: valid header, seeded manufacturer/product/serial, checksum, clear
+    // extension blocks, deterministic per seed.
+    uint8_t edid[256]{};
+    std::memset(edid, 0xAA, sizeof(edid));
+    hwid::spoof_edid(edid, sizeof(edid), 0x12345678u, 0);
+    CHECK(edid[0] == 0x00 && edid[1] == 0xFF && edid[7] == 0x00);
+    CHECK(edid[8] != 0 || edid[9] != 0);
+    CHECK(edid[126] == 0);
+    uint8_t esum = 0;
+    for (size_t i = 0; i < 128; ++i) esum = static_cast<uint8_t>(esum + edid[i]);
+    CHECK(esum == 0);
+    CHECK(edid[128] == 0 && edid[255] == 0);
+    uint8_t edid_same[128]{};
+    hwid::spoof_edid(edid_same, sizeof(edid_same), 0x12345678u, 0);
+    CHECK(std::memcmp(edid, edid_same, 128) == 0);
+    uint8_t edid_other[128]{};
+    hwid::spoof_edid(edid_other, sizeof(edid_other), 0x12345679u, 0);
+    CHECK(std::memcmp(edid, edid_other, 128) != 0);
     uint8_t other[128]{};
     std::memcpy(other, orig, sizeof(other));
     hwid::spoof_smbios(other, 8 + tlen, 0x12345679u);
@@ -383,6 +407,126 @@ void test_probes() {
     CHECK(probes::is_self_module_name_a("C:\\Games\\MODULE.DLL"));
     CHECK(probes::is_self_module_name_w(L"module.dll"));
     CHECK(!probes::is_self_module_name_a("kernel32.dll"));
+    ++g_pass;
+}
+
+void test_raw_syscall_guard() {
+    uint8_t stub[11] = {0x4C, 0x8B, 0xD1, 0xB8, 0x19, 0, 0, 0, 0x0F, 0x05, 0xC3};
+    CHECK(probes::raw_stub_ssn(stub, sizeof(stub)) == 0x19u);
+    CHECK(probes::raw_stub_ssn(stub, 10) == 0xFFFFFFFFu);
+    uint8_t bad[11]{};
+    std::memcpy(bad, stub, sizeof(bad));
+    bad[8] = 0x90;
+    CHECK(probes::raw_stub_ssn(bad, sizeof(bad)) == 0xFFFFFFFFu);
+
+    CHECK(probes::populate_nt_ssn_map() > 0);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    CHECK(nt != nullptr);
+    auto* qip = reinterpret_cast<const uint8_t*>(GetProcAddress(nt, "NtQueryInformationProcess"));
+    CHECK(qip != nullptr);
+    uint32_t ssn = 0;
+    std::memcpy(&ssn, qip + 4, sizeof(ssn));
+    CHECK(probes::nt_wrapper_for_ssn(ssn) != 0);
+
+    // Build a tiny PE image with one executable section holding a canonical
+    // direct-syscall stub for a wrapped syscall.
+    auto* img = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(img != nullptr);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img);
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    auto* nt_hdr = reinterpret_cast<IMAGE_NT_HEADERS64*>(img + 0x80);
+    nt_hdr->Signature = IMAGE_NT_SIGNATURE;
+    nt_hdr->FileHeader.NumberOfSections = 1;
+    nt_hdr->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt_hdr->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt_hdr->OptionalHeader.SizeOfImage = 0x10000;
+    auto* sec = IMAGE_FIRST_SECTION(nt_hdr);
+    std::memcpy(sec->Name, ".text", 5);
+    sec->VirtualAddress = 0x1000;
+    sec->Misc.VirtualSize = 0x1000;
+    sec->Characteristics = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    uint8_t* raw_stub = img + 0x1100;
+    std::memcpy(raw_stub, stub, sizeof(stub));
+    std::memcpy(raw_stub + 4, &ssn, sizeof(ssn));
+
+    size_t patched = probes::install_raw_syscall_guard(img);
+    CHECK(patched == 1);
+    CHECK(raw_stub[0] == 0xE9);
+    CHECK(raw_stub[10] == 0xC3);
+    CHECK(probes::install_raw_syscall_guard(img) == 0);
+    VirtualFree(img, 0, MEM_RELEASE);
+    ++g_pass;
+}
+
+void test_dir_layouts() {
+    struct Case {
+        uint32_t cls;
+        uint32_t name_off;
+    };
+    const Case cases[] = {{63, 114}, {78, 80}, {79, 106}, {80, 96}, {81, 122}};
+    const wchar_t* hidden_name = L"module.dll";
+    CHECK(probes::is_self_module_name_w(hidden_name));
+
+    for (const Case& c : cases) {
+        uint32_t len_off = 0;
+        uint32_t name_off = 0;
+        CHECK(probes::dir_entry_layout_for(c.cls, len_off, name_off));
+        CHECK(len_off == 60);
+        CHECK(name_off == c.name_off);
+
+        auto rec_size_for = [&](const wchar_t* name) -> uint32_t {
+            uint32_t chars = static_cast<uint32_t>(std::wcslen(name));
+            return (name_off + chars * 2 + 7u) & ~7u;
+        };
+        auto write_rec = [&](uint8_t* at, uint32_t next, const wchar_t* name, uint32_t rec_size) {
+            std::memset(at, 0, rec_size);
+            std::memcpy(at, &next, 4);
+            uint32_t name_len = static_cast<uint32_t>(std::wcslen(name) * 2);
+            std::memcpy(at + len_off, &name_len, 4);
+            std::memcpy(at + name_off, name, name_len);
+        };
+
+        const wchar_t* vis1 = L"alpha.txt";
+        const wchar_t* vis2 = L"omega.txt";
+        const uint32_t s1 = rec_size_for(vis1);
+        const uint32_t s2 = rec_size_for(hidden_name);
+        const uint32_t s3 = rec_size_for(vis2);
+        CHECK(s1 <= 512 && s2 <= 512 && s3 <= 512);
+
+        uint8_t buf[1536]{};
+        write_rec(buf, s1, vis1, s1);
+        write_rec(buf + s1, s2, hidden_name, s2);
+        write_rec(buf + s1 + s2, 0, vis2, s3);
+        uint32_t bytes = s1 + s2 + s3;
+        probes::filter_directory_raw(buf, bytes, c.cls);
+        CHECK(bytes == s1 + s2 + s3);
+        uint32_t next1 = 0;
+        std::memcpy(&next1, buf, 4);
+        CHECK(next1 == s1 + s2);
+        uint32_t nlen3 = 0;
+        std::memcpy(&nlen3, buf + s1 + s2 + len_off, 4);
+        CHECK(nlen3 == std::wcslen(vis2) * 2);
+        CHECK(std::memcmp(buf + s1 + s2 + name_off, vis2, nlen3) == 0);
+
+        // Hidden entry as the only entry clears the buffer.
+        uint8_t only[512]{};
+        write_rec(only, 0, hidden_name, s2);
+        uint32_t only_bytes = s2;
+        probes::filter_directory_raw(only, only_bytes, c.cls);
+        CHECK(only_bytes == 0);
+
+        // Hidden trailing entry truncates at the previous record.
+        uint8_t tail[1024]{};
+        write_rec(tail, s1, vis1, s1);
+        write_rec(tail + s1, 0, hidden_name, s2);
+        uint32_t tail_bytes = s1 + s2;
+        probes::filter_directory_raw(tail, tail_bytes, c.cls);
+        CHECK(tail_bytes == s1);
+        uint32_t tail_next = 1;
+        std::memcpy(&tail_next, tail, 4);
+        CHECK(tail_next == 0);
+    }
     ++g_pass;
 }
 
@@ -677,6 +821,8 @@ int main() {
     test_hwid_surfaces();
     test_hooks();
     test_probes();
+    test_raw_syscall_guard();
+    test_dir_layouts();
     test_services();
     test_violation();
     test_init_scan();
