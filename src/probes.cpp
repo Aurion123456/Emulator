@@ -59,6 +59,8 @@ using Tick64Fn = ULONGLONG(WINAPI*)();
 using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*);
 using UnbiasedFn = BOOL(WINAPI*)(PULONGLONG);
 using FileTimeFn = void(WINAPI*)(LPFILETIME);
+using SysTimeFn = void(WINAPI*)(LPSYSTEMTIME);
+using ThreadTimesFn = BOOL(WINAPI*)(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
 using GetThreadCtxFn = BOOL(WINAPI*)(HANDLE, LPCONTEXT);
 using WsaSendToFn = int(WINAPI*)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const sockaddr*, int, LPWSAOVERLAPPED,
                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE);
@@ -188,6 +190,9 @@ std::atomic<void*> g_qpc{nullptr};
 std::atomic<void*> g_unbiased{nullptr};
 std::atomic<void*> g_precise_ft{nullptr};
 std::atomic<void*> g_sys_ft{nullptr};
+std::atomic<void*> g_sys_time{nullptr};
+std::atomic<void*> g_local_time{nullptr};
+std::atomic<void*> g_thread_times{nullptr};
 std::atomic<void*> g_get_tctx{nullptr};
 std::atomic<void*> g_wsasendto{nullptr};
 std::atomic<void*> g_sendto{nullptr};
@@ -248,6 +253,8 @@ std::atomic<uint64_t> g_qpc_prev_real{0};
 std::atomic<uint64_t> g_qpc_prev_virt{0};
 std::atomic<uint64_t> g_unb_prev_real{0};
 std::atomic<uint64_t> g_unb_prev_virt{0};
+std::atomic<uint64_t> g_wall_prev_real{0};
+std::atomic<uint64_t> g_wall_prev_virt{0};
 std::atomic<int64_t> g_qpc_freq{0};
 
 constexpr ULONG PROCESS_DEBUG_PORT = 7;
@@ -992,9 +999,27 @@ BOOL WINAPI unbiased_time(PULONGLONG out) {
     return r;
 }
 
+uint64_t filetime_to_u64(const FILETIME& ft) {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+}
+
+void u64_to_filetime(uint64_t v, FILETIME& ft) {
+    ft.dwLowDateTime = static_cast<DWORD>(v & 0xFFFFFFFFu);
+    ft.dwHighDateTime = static_cast<DWORD>(v >> 32);
+}
+
+uint64_t smooth_wall_filetime(uint64_t raw) {
+    if (raw == 0) return raw;
+    return smooth_atomic_clock(g_wall_prev_real, g_wall_prev_virt, raw, 20000000ULL, 160000ULL);
+}
+
 void WINAPI precise_ft(LPFILETIME out) {
     auto fn = reinterpret_cast<FileTimeFn>(g_precise_ft.load(std::memory_order_acquire));
     if (fn) fn(out);
+    if (config::stealth() && out) {
+        uint64_t v = smooth_wall_filetime(filetime_to_u64(*out));
+        if (v != 0) u64_to_filetime(v, *out);
+    }
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
                 EMU_RETURN_ADDRESS(), out ? out->dwLowDateTime : 0, out ? out->dwHighDateTime : 0, 0, 0);
 }
@@ -1002,8 +1027,55 @@ void WINAPI precise_ft(LPFILETIME out) {
 void WINAPI sys_ft(LPFILETIME out) {
     auto fn = reinterpret_cast<FileTimeFn>(g_sys_ft.load(std::memory_order_acquire));
     if (fn) fn(out);
+    if (config::stealth() && out) {
+        uint64_t v = smooth_wall_filetime(filetime_to_u64(*out));
+        if (v != 0) u64_to_filetime(v, *out);
+    }
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
                 EMU_RETURN_ADDRESS(), out ? out->dwLowDateTime : 0, out ? out->dwHighDateTime : 0, 0, 0);
+}
+
+void WINAPI sys_time(LPSYSTEMTIME out) {
+    auto fn = reinterpret_cast<SysTimeFn>(g_sys_time.load(std::memory_order_acquire));
+    if (!fn) return;
+    fn(out);
+    if (!config::stealth() || !out) return;
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(out, &ft)) return;
+    uint64_t v = smooth_wall_filetime(filetime_to_u64(ft));
+    FILETIME sft{};
+    u64_to_filetime(v, sft);
+    SYSTEMTIME st{};
+    if (FileTimeToSystemTime(&sft, &st)) *out = st;
+}
+
+void WINAPI local_time(LPSYSTEMTIME out) {
+    auto fn = reinterpret_cast<SysTimeFn>(g_local_time.load(std::memory_order_acquire));
+    if (!fn) return;
+    fn(out);
+    if (!config::stealth() || !out) return;
+    SYSTEMTIME utc{};
+    GetSystemTime(&utc);
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&utc, &ft)) return;
+    uint64_t v = smooth_wall_filetime(filetime_to_u64(ft));
+    FILETIME sft{};
+    u64_to_filetime(v, sft);
+    SYSTEMTIME utc2{};
+    SYSTEMTIME loc{};
+    if (FileTimeToSystemTime(&sft, &utc2) && SystemTimeToTzSpecificLocalTime(nullptr, &utc2, &loc)) {
+        *out = loc;
+    }
+}
+
+BOOL WINAPI get_thread_times(HANDLE thread, LPFILETIME creation, LPFILETIME exit_time, LPFILETIME kernel,
+                             LPFILETIME user) {
+    if (config::stealth() && thread && state::is_hidden_tid(GetThreadId(thread))) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<ThreadTimesFn>(g_thread_times.load(std::memory_order_acquire));
+    return fn ? fn(thread, creation, exit_time, kernel, user) : FALSE;
 }
 
 int WINAPI wsa_send_to(SOCKET s, LPWSABUF bufs, DWORD cnt, LPDWORD sent, DWORD flags, const sockaddr* to, int to_len,
@@ -1845,6 +1917,9 @@ bool hook(const char* name, void* real, void** out) {
         {"QueryUnbiasedInterruptTime", g_unbiased, reinterpret_cast<void*>(&unbiased_time)},
         {"GetSystemTimePreciseAsFileTime", g_precise_ft, reinterpret_cast<void*>(&precise_ft)},
         {"GetSystemTimeAsFileTime", g_sys_ft, reinterpret_cast<void*>(&sys_ft)},
+        {"GetSystemTime", g_sys_time, reinterpret_cast<void*>(&sys_time)},
+        {"GetLocalTime", g_local_time, reinterpret_cast<void*>(&local_time)},
+        {"GetThreadTimes", g_thread_times, reinterpret_cast<void*>(&get_thread_times)},
         {"GetThreadContext", g_get_tctx, reinterpret_cast<void*>(&get_thread_ctx)},
         {"WSASendTo", g_wsasendto, reinterpret_cast<void*>(&wsa_send_to)},
         {"sendto", g_sendto, reinterpret_cast<void*>(&send_to)},
@@ -1998,6 +2073,9 @@ uintptr_t wrapper_for(const char* symbol) {
         {"QueryUnbiasedInterruptTime", reinterpret_cast<void*>(&unbiased_time)},
         {"GetSystemTimePreciseAsFileTime", reinterpret_cast<void*>(&precise_ft)},
         {"GetSystemTimeAsFileTime", reinterpret_cast<void*>(&sys_ft)},
+        {"GetSystemTime", reinterpret_cast<void*>(&sys_time)},
+        {"GetLocalTime", reinterpret_cast<void*>(&local_time)},
+        {"GetThreadTimes", reinterpret_cast<void*>(&get_thread_times)},
         {"GetThreadContext", reinterpret_cast<void*>(&get_thread_ctx)},
         {"WSASendTo", reinterpret_cast<void*>(&wsa_send_to)},
         {"sendto", reinterpret_cast<void*>(&send_to)},

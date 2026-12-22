@@ -33,6 +33,9 @@ using CompNameExAFn = BOOL(WINAPI*)(COMPUTER_NAME_FORMAT, LPSTR, LPDWORD);
 using HwProfileWFn = BOOL(WINAPI*)(LPHW_PROFILE_INFOW);
 using HwProfileAFn = BOOL(WINAPI*)(LPHW_PROFILE_INFOA);
 using SetupIdFn = BOOL(WINAPI*)(PVOID, PVOID, PWSTR, DWORD, PDWORD);
+using SetupIdAFn = BOOL(WINAPI*)(PVOID, PVOID, PSTR, DWORD, PDWORD);
+using CmDevIdAFn = ULONG(WINAPI*)(DWORD, PSTR, ULONG, ULONG);
+using CmDevIdWFn = ULONG(WINAPI*)(DWORD, PWSTR, ULONG, ULONG);
 using RegOpenExAFn = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
 using RegOpenExWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
 using RegCreateExAFn = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPDWORD, LPSTR, DWORD, REGSAM, LPSECURITY_ATTRIBUTES, PHKEY,
@@ -63,6 +66,9 @@ std::atomic<void*> g_hw_profile_w{nullptr};
 std::atomic<void*> g_hw_profile_a{nullptr};
 std::atomic<void*> g_adapters_info{nullptr};
 std::atomic<void*> g_setup_id{nullptr};
+std::atomic<void*> g_setup_id_a{nullptr};
+std::atomic<void*> g_cm_dev_id_a{nullptr};
+std::atomic<void*> g_cm_dev_id_w{nullptr};
 std::atomic<void*> g_reg_open_a{nullptr};
 std::atomic<void*> g_reg_open_w{nullptr};
 std::atomic<void*> g_reg_create_a{nullptr};
@@ -712,33 +718,94 @@ BOOL WINAPI hook_hw_profile_a(LPHW_PROFILE_INFOA info) {
     return ok;
 }
 
+void spoof_instance_suffix_w(PWSTR id, size_t cap) {
+    if (!id || cap == 0) return;
+    size_t len = 0;
+    while (len < cap && id[len] != L'\0')
+        ++len;
+    size_t split = len;
+    while (split > 0 && id[split - 1] != L'\\')
+        --split;
+    if (split > 0 && split < len) {
+        uint32_t s = state::seed() ^ SALT_SETUP ^ static_cast<uint32_t>(split);
+        for (size_t i = split; i < len; ++i) {
+            uint32_t old = static_cast<uint32_t>(id[i]);
+            uint32_t rot = (old * 0x9E3779B9u);
+            rot = (rot << 5) | (rot >> 27);
+            s ^= rot;
+            s = (s * 0x85EBCA6Bu) ^ (s >> 13);
+            id[i] = static_cast<wchar_t>(HEX_UPPER[s & 15]);
+        }
+    }
+}
+
+void spoof_instance_suffix_a(PSTR id, size_t cap) {
+    if (!id || cap == 0) return;
+    size_t len = 0;
+    while (len < cap && id[len] != '\0')
+        ++len;
+    size_t split = len;
+    while (split > 0 && id[split - 1] != '\\')
+        --split;
+    if (split > 0 && split < len) {
+        uint32_t s = state::seed() ^ SALT_SETUP ^ static_cast<uint32_t>(split);
+        for (size_t i = split; i < len; ++i) {
+            uint32_t old = static_cast<uint8_t>(id[i]);
+            uint32_t rot = (old * 0x9E3779B9u);
+            rot = (rot << 5) | (rot >> 27);
+            s ^= rot;
+            s = (s * 0x85EBCA6Bu) ^ (s >> 13);
+            id[i] = static_cast<char>(HEX_UPPER[s & 15]);
+        }
+    }
+}
+
 BOOL WINAPI hook_setup_instance_id(PVOID dev_info, PVOID dev_data, PWSTR id, DWORD buf_len, PDWORD required) {
     void* real = g_setup_id.load(std::memory_order_acquire);
     if (!real) return FALSE;
     BOOL ok = reinterpret_cast<SetupIdFn>(real)(dev_info, dev_data, id, buf_len, required);
     if (config::rand_hwid() && ok && id && buf_len != 0) {
-        size_t cap = std::min<size_t>(buf_len, 1024);
-        size_t len = 0;
-        while (len < cap && id[len] != L'\0')
-            ++len;
-        size_t split = len;
-        while (split > 0 && id[split - 1] != L'\\')
-            --split;
-        if (split > 0 && split < len) {
-            uint32_t s = state::seed() ^ SALT_SETUP ^ static_cast<uint32_t>(split);
-            for (size_t i = split; i < len; ++i) {
-                uint32_t old = static_cast<uint32_t>(id[i]);
-                uint32_t rot = (old * 0x9E3779B9u);
-                rot = (rot << 5) | (rot >> 27);
-                s ^= rot;
-                s = (s * 0x85EBCA6Bu) ^ (s >> 13);
-                id[i] = static_cast<wchar_t>(HEX_UPPER[s & 15]);
-            }
-        }
+        spoof_instance_suffix_w(id, std::min<size_t>(buf_len, 1024));
     }
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
                 EMU_RETURN_ADDRESS(), SRC_SETUP, static_cast<uint64_t>(ok), buf_len, 0);
     return ok;
+}
+
+BOOL WINAPI hook_setup_instance_id_a(PVOID dev_info, PVOID dev_data, PSTR id, DWORD buf_len, PDWORD required) {
+    auto fn = reinterpret_cast<SetupIdAFn>(g_setup_id_a.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    BOOL ok = fn(dev_info, dev_data, id, buf_len, required);
+    if (config::rand_hwid() && ok && id && buf_len != 0) {
+        spoof_instance_suffix_a(id, std::min<size_t>(buf_len, 1024));
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_SETUP, static_cast<uint64_t>(ok), buf_len, 0);
+    return ok;
+}
+
+ULONG WINAPI hook_cm_dev_id_a(DWORD dev, PSTR buf, ULONG len, ULONG flags) {
+    auto fn = reinterpret_cast<CmDevIdAFn>(g_cm_dev_id_a.load(std::memory_order_acquire));
+    if (!fn) return static_cast<ULONG>(0xD);
+    ULONG st = fn(dev, buf, len, flags);
+    if (config::rand_hwid() && st == 0 && buf && len != 0) {
+        spoof_instance_suffix_a(buf, std::min<size_t>(len, 1024));
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_SETUP, static_cast<uint64_t>(st), len, 0);
+    return st;
+}
+
+ULONG WINAPI hook_cm_dev_id_w(DWORD dev, PWSTR buf, ULONG len, ULONG flags) {
+    auto fn = reinterpret_cast<CmDevIdWFn>(g_cm_dev_id_w.load(std::memory_order_acquire));
+    if (!fn) return static_cast<ULONG>(0xD);
+    ULONG st = fn(dev, buf, len, flags);
+    if (config::rand_hwid() && st == 0 && buf && len != 0) {
+        spoof_instance_suffix_w(buf, std::min<size_t>(len, 1024));
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_SETUP, static_cast<uint64_t>(st), len, 0);
+    return st;
 }
 
 // --- Hidden profile registry key -------------------------------------------
@@ -1343,6 +1410,18 @@ uintptr_t wrap_import(const char* symbol, uintptr_t real) {
     if (std::strcmp(symbol, "SetupDiGetDeviceInstanceIdW") == 0) {
         set_once(g_setup_id, real);
         return reinterpret_cast<uintptr_t>(&hook_setup_instance_id);
+    }
+    if (std::strcmp(symbol, "SetupDiGetDeviceInstanceIdA") == 0) {
+        set_once(g_setup_id_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_setup_instance_id_a);
+    }
+    if (std::strcmp(symbol, "CM_Get_Device_IDA") == 0) {
+        set_once(g_cm_dev_id_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_cm_dev_id_a);
+    }
+    if (std::strcmp(symbol, "CM_Get_Device_IDW") == 0) {
+        set_once(g_cm_dev_id_w, real);
+        return reinterpret_cast<uintptr_t>(&hook_cm_dev_id_w);
     }
     return 0;
 }

@@ -217,6 +217,9 @@ void test_hwid_surfaces() {
     CHECK(std::memcmp(again, buf, 8 + tlen) == 0);
     CHECK(hwid::wrap_import("RegEnumKeyExW", 0) != 0);
     CHECK(hwid::wrap_import("RegEnumKeyExA", 0) != 0);
+    CHECK(hwid::wrap_import("CM_Get_Device_IDA", 0) != 0);
+    CHECK(hwid::wrap_import("CM_Get_Device_IDW", 0) != 0);
+    CHECK(hwid::wrap_import("SetupDiGetDeviceInstanceIdA", 0) != 0);
     CHECK(hwid::wrap_import("RegQueryInfoKeyW", 0) != 0);
     CHECK(hwid::wrap_import("RegQueryInfoKeyA", 0) != 0);
     CHECK(hwid::wrap_import("RegCloseKey", 0) != 0);
@@ -291,6 +294,9 @@ void test_probes() {
     CHECK(probes::wrapper_for("QueryUnbiasedInterruptTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimePreciseAsFileTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimeAsFileTime") != 0);
+    CHECK(probes::wrapper_for("GetSystemTime") != 0);
+    CHECK(probes::wrapper_for("GetLocalTime") != 0);
+    CHECK(probes::wrapper_for("GetThreadTimes") != 0);
     CHECK(probes::wrapper_for("GetThreadContext") != 0);
     CHECK(probes::wrapper_for("VirtualQueryEx") != 0);
     CHECK(probes::wrapper_for("LdrGetDllHandle") != 0);
