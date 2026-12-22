@@ -11,6 +11,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <string>
 #include <vector>
 
 namespace detlog {
@@ -521,13 +523,53 @@ void set_module_status(const char* status, uint32_t err) {
 }
 
 const char* eval_status(const Stats& st_det, const violation::Snapshot& vs) {
-    if (st_det.confirmed > 0 || vs.require_bypass != 0 || vs.state_mode >= 3) {
+    if (st_det.confirmed > 0 || vs.state_mode >= 3 ||
+        (vs.ctx_found && vs.lua_ok && vs.ping_mask != 0x7u)) {
         return "FLAGGED";
     }
     return "CLEAN";
 }
 
 namespace {
+void format_violation_session(const violation::Snapshot& vs, char (&ctx_txt)[64], char (&ssid_txt)[40],
+                              char (&place_txt)[32], char (&hb_job_txt)[32], char (&hb_seq_txt)[32],
+                              char (&hb_int_txt)[32], char (&hb_last_txt)[32]) {
+    if (vs.ctx_found) {
+        std::snprintf(ctx_txt, sizeof(ctx_txt), "active@0x%016llX", static_cast<unsigned long long>(vs.script_context));
+    } else {
+        std::snprintf(ctx_txt, sizeof(ctx_txt), "waiting");
+    }
+    std::snprintf(ssid_txt, sizeof(ssid_txt), "%s", vs.ssid[0] ? vs.ssid : "n/a");
+    if (vs.place_id != 0) {
+        std::snprintf(place_txt, sizeof(place_txt), "%llu", static_cast<unsigned long long>(vs.place_id));
+    } else {
+        std::snprintf(place_txt, sizeof(place_txt), "n/a");
+    }
+    if (!vs.hb_found) {
+        std::snprintf(hb_job_txt, sizeof(hb_job_txt), "n/a");
+        std::snprintf(hb_seq_txt, sizeof(hb_seq_txt), "n/a");
+        std::snprintf(hb_int_txt, sizeof(hb_int_txt), "n/a");
+        std::snprintf(hb_last_txt, sizeof(hb_last_txt), "n/a");
+        return;
+    }
+    std::snprintf(hb_job_txt, sizeof(hb_job_txt), "0x%016llX", static_cast<unsigned long long>(vs.hb_job));
+    if (vs.hb_seq_known) {
+        std::snprintf(hb_seq_txt, sizeof(hb_seq_txt), "%lld", static_cast<long long>(vs.hb_seq));
+    } else {
+        std::snprintf(hb_seq_txt, sizeof(hb_seq_txt), "n/a");
+    }
+    if (vs.hb_int_known) {
+        std::snprintf(hb_int_txt, sizeof(hb_int_txt), "%.1f ms", vs.hb_int_ms);
+    } else {
+        std::snprintf(hb_int_txt, sizeof(hb_int_txt), "n/a");
+    }
+    if (vs.hb_last_known) {
+        std::snprintf(hb_last_txt, sizeof(hb_last_txt), "%.1fs", vs.hb_last_s);
+    } else {
+        std::snprintf(hb_last_txt, sizeof(hb_last_txt), "n/a");
+    }
+}
+
 int format_status(char* out, size_t cap, const char* stage, uint32_t code, const char* detail) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -545,6 +587,10 @@ int format_status(char* out, size_t cap, const char* stage, uint32_t code, const
     services::coverage(svc_mask, svc_hits);
     const char* v_stat = eval_status(st_det, vs);
 
+    char ctx_txt[64]{}, ssid_txt[40]{}, place_txt[32]{};
+    char hb_job_txt[32]{}, hb_seq_txt[32]{}, hb_int_txt[32]{}, hb_last_txt[32]{};
+    format_violation_session(vs, ctx_txt, ssid_txt, place_txt, hb_job_txt, hb_seq_txt, hb_int_txt, hb_last_txt);
+
     return std::snprintf(
         out, cap,
         "RobloxPlayerBeta Emulator Status\r\n"
@@ -558,7 +604,9 @@ int format_status(char* out, size_t cap, const char* stage, uint32_t code, const
         "HWIDSeed : 0x%08X (%s)\r\n"
         "Module   : %s (%s, err=%lu)\r\n"
         "Checker  : stat=%s heat=%u susp=%u conf=%u svc_hits=%u (mask=0x%X)\r\n"
-        "Luau     : ctx=%s req_bypass=%u mode=0x%X ping_mask=0x%X flags=[0x%08X, 0x%08X] fixes=%u\r\n"
+        "Luau     : ctx=%s lua=%s mode=0x%X bits=0x%X defaultVm=0x%X robloxVm=0x%X flags=[0x%08X, 0x%08X] fixes=%u\r\n"
+        "Session  : ssid=%s place=%s\r\n"
+        "Heartbeat: job=%s seq=%s int=%s last=%s\r\n"
         "Probes   : total=%u self=%u dbg=%u mem=%u mod=%u thr=%u time=%u hwid=%u\r\n",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, stage ? stage : "UNKNOWN", code,
         (detail && detail[0] != '\0') ? " - " : "", (detail && detail[0] != '\0') ? detail : "", profile::CLIENT_BUILD,
@@ -566,10 +614,11 @@ int format_status(char* out, size_t cap, const char* stage, uint32_t code, const
         config::debug_log() ? "on" : "off", config::rotate_hwid() ? "on" : "off", config::tls_enable() ? "on" : "off",
         config::violation_enable() ? "on" : "off", config::stealth() ? "on" : "off", state::seed(), seed_mode, mod_utf8,
         g_mod_status, static_cast<unsigned long>(g_mod_err.load(std::memory_order_acquire)), v_stat, det_heat(),
-        st_det.suspicious, st_det.confirmed, svc_hits, svc_mask, vs.ctx_found ? "active" : "waiting", vs.require_bypass,
-        vs.state_mode, vs.ping_mask, vs.lua_flags[0], vs.lua_flags[1], vs.fixes_applied, st_det.total, st_det.self_seen,
-        st_det.debug_checks, st_det.mem_scans, st_det.mod_enums, st_det.thread_stack, st_det.timing_probes,
-        st_det.hwid_reads);
+        st_det.suspicious, st_det.confirmed, svc_hits, svc_mask, ctx_txt, vs.lua_ok ? "ok" : "waiting",
+        vs.state_mode, vs.ping_mask, vs.default_vm_bits, vs.roblox_vm_bits, vs.lua_flags[0], vs.lua_flags[1],
+        vs.fixes_applied, ssid_txt, place_txt, hb_job_txt, hb_seq_txt, hb_int_txt, hb_last_txt, st_det.total,
+        st_det.self_seen, st_det.debug_checks, st_det.mem_scans, st_det.mod_enums, st_det.thread_stack,
+        st_det.timing_probes, st_det.hwid_reads);
 }
 } // namespace
 
@@ -765,6 +814,157 @@ void read_roblox_user(char* user, size_t user_cap, char* disp, size_t disp_cap, 
     CloseHandle(h);
 }
 
+namespace {
+
+bool g_console_color = true;
+
+#define C_RST    (g_console_color ? L"\x1b[0m" : L"")
+#define C_BOLD   (g_console_color ? L"\x1b[1m" : L"")
+#define C_BORDER (g_console_color ? L"\x1b[38;5;240m" : L"")
+#define C_GREEN  (g_console_color ? L"\x1b[38;5;114m" : L"")
+#define C_RED    (g_console_color ? L"\x1b[38;5;203m" : L"")
+#define C_AMBER  (g_console_color ? L"\x1b[38;5;214m" : L"")
+#define C_CYAN   (g_console_color ? L"\x1b[38;5;80m"  : L"")
+#define C_BLUE   (g_console_color ? L"\x1b[38;5;111m" : L"")
+#define C_WHITE  (g_console_color ? L"\x1b[38;5;253m" : L"")
+#define C_GRAY   (g_console_color ? L"\x1b[38;5;245m" : L"")
+
+constexpr size_t W_INNER = 72;
+constexpr size_t W_TEXT = 70;
+
+size_t vis_len(const std::wstring& s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\x1b') {
+            while (i < s.size() && s[i] != L'm') ++i;
+        } else {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::wstring w_clip(const std::wstring& s, size_t maxW) {
+    if (vis_len(s) <= maxW) return s;
+    std::wstring out;
+    size_t n = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\x1b') {
+            size_t j = i;
+            while (j < s.size() && s[j] != L'm') ++j;
+            if (j < s.size()) {
+                out.append(s, i, j - i + 1);
+                i = j;
+            }
+            continue;
+        }
+        if (n >= maxW) break;
+        out += s[i];
+        ++n;
+    }
+    out += C_RST;
+    return out;
+}
+
+constexpr size_t W_WIDTH = 100;
+
+std::wstring w_hex_ptr(uintptr_t v) {
+    wchar_t b[32];
+    swprintf_s(b, L"0x%016llX", static_cast<unsigned long long>(v));
+    return b;
+}
+
+std::wstring w_hex32(uint32_t v) {
+    wchar_t b[16];
+    swprintf_s(b, L"0x%X", v);
+    return b;
+}
+
+std::wstring w_hex8(uint32_t v) {
+    wchar_t b[16];
+    swprintf_s(b, L"0x%08X", v);
+    return b;
+}
+
+std::wstring w_from_utf8(const char* s) {
+    if (!s || !s[0]) return L"";
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (need <= 1) return L"";
+    std::wstring out(static_cast<size_t>(need - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), need);
+    return out;
+}
+
+std::wstring w_onoff(bool on) {
+    return on ? (std::wstring(C_GREEN) + C_BOLD + L"on" + C_RST)
+              : (std::wstring(C_GRAY) + L"off" + C_RST);
+}
+
+std::wstring w_num(uint64_t v) {
+    return std::to_wstring(v);
+}
+
+std::wstring w_tag(const wchar_t* color, const std::wstring& text) {
+    return std::wstring(color) + C_BOLD + L"[ " + text + L" ]" + C_RST;
+}
+
+std::wstring w_rail(const std::wstring& title, const std::wstring& right = L"") {
+    const std::wstring left = std::wstring(C_CYAN) + C_BOLD + L"\u258C " + title + C_RST;
+    const size_t used = 2 + title.size();
+    const size_t rn = vis_len(right);
+    size_t fill = 1;
+    if (rn == 0) {
+        if (used < W_WIDTH) fill = W_WIDTH - used - 1;
+    } else if (used + rn + 3 <= W_WIDTH) {
+        fill = W_WIDTH - used - rn - 3;
+    }
+    return left + L" " + C_BORDER + std::wstring(fill, L'\u2500') + C_RST + (rn ? L" " + right : L"");
+}
+
+int console_rows(HANDLE out) {
+    if (!out || out == INVALID_HANDLE_VALUE) return 0;
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (!GetConsoleScreenBufferInfo(out, &csbi)) return 0;
+    return static_cast<int>(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+}
+
+void write_console_wide(HANDLE con_out, std::wstring& text) {
+    if (!con_out || con_out == INVALID_HANDLE_VALUE || text.empty()) return;
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+    DWORD written = 0;
+    WriteConsoleW(con_out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+}
+
+void configure_console_font(HANDLE con_out) {
+    SetConsoleOutputCP(CP_UTF8);
+    CONSOLE_FONT_INFOEX fi{};
+    fi.cbSize = sizeof(fi);
+    if (GetCurrentConsoleFontEx(con_out, FALSE, &fi)) {
+        const wchar_t* faces[] = { L"Cascadia Mono", L"Consolas" };
+        for (const wchar_t* face : faces) {
+            wcscpy_s(fi.FaceName, face);
+            fi.dwFontSize.X = 0;
+            fi.dwFontSize.Y = 16;
+            fi.FontFamily = FF_MODERN | TMPF_TRUETYPE;
+            fi.FontWeight = FW_NORMAL;
+            if (SetCurrentConsoleFontEx(con_out, FALSE, &fi)) break;
+        }
+    }
+    const COORD largest = GetLargestConsoleWindowSize(con_out);
+    if (largest.X >= W_WIDTH && largest.Y >= 26) {
+        const SHORT cols = static_cast<SHORT>(largest.X >= 104 ? 104 : largest.X);
+        const SHORT rows = static_cast<SHORT>(largest.Y >= 30 ? 28 : largest.Y);
+        SMALL_RECT tiny{0, 0, 0, 0};
+        if (SetConsoleWindowInfo(con_out, TRUE, &tiny)) {
+            SetConsoleScreenBufferSize(con_out, COORD{cols, rows});
+            SMALL_RECT win{0, 0, static_cast<SHORT>(cols - 1), static_cast<SHORT>(rows - 1)};
+            SetConsoleWindowInfo(con_out, TRUE, &win);
+        }
+    }
+}
+
+} // namespace
+
 void render_console(HANDLE con_out, const char* notice) {
     if (!con_out || con_out == INVALID_HANDLE_VALUE) return;
 
@@ -784,43 +984,172 @@ void render_console(HANDLE con_out, const char* notice) {
     services::coverage(svc_mask, svc_hits);
 
     const char* v_stat = eval_status(st_det, vs);
-    const char* stat_color = (std::strcmp(v_stat, "CLEAN") == 0) ? "\x1b[32m" : "\x1b[31m";
+    const bool clean = std::strcmp(v_stat, "CLEAN") == 0;
+    const bool lua_clean = vs.ctx_found && vs.lua_ok && vs.ping_mask == 0x7u && vs.state_mode < 3;
+    const uint64_t up_s = boot_ms() / 1000;
+    const uint32_t rate_drop = det_rate_drop();
 
-    uint64_t up_s = boot_ms() / 1000;
-    char text[3072]{};
-    int len = std::snprintf(
-        text, sizeof(text),
-        "\x1b[2J\x1b[H"
-        "  [session]   build: %s | pid: %lu | uptime: %llus\r\n"
-        "  [user]      name: %s (%s) | id: %s\r\n"
-        "  [hwid]      seed: 0x%08X (%s) | rand_hwid=%s rand_id=%s rot=%s\r\n"
-        "  [stealth]   stealth=%s tls=%s viol=%s mux=%s | mod: %s [%s]\r\n"
-        "\r\n"
-        "  [status]    stat: %s%s\x1b[0m | heat: %u | susp: %u | conf: %u\r\n"
-        "  [luau]      ctx: %s | req_bypass: %u | mode: 0x%X | mask: 0x%X\r\n"
-        "              flags: [0x%08X, 0x%08X] | fixes: %u\r\n"
-        "  [hyperion]  svc_rules: %u/%zu (mask=0x%X) | svc_evt: %u | blocked: %u\r\n"
-        "  [probes]    total: %u | dbg: %u | mem: %u | mod: %u | thr/stk: %u\r\n"
-        "              time: %u | hwid: %u | rate_drop: %u\r\n"
-        "  [last]      %s/%s/%s (rva=0x%llX)\r\n"
-        "\r\n"
-        "  [R] Refresh   [S] Save emu_status.txt   [Q] Hide Console\r\n"
-        "%s%s",
-        profile::CLIENT_BUILD, GetCurrentProcessId(), static_cast<unsigned long long>(up_s), user, disp, uid,
-        state::seed(), seed_mode, config::rand_hwid() ? "on" : "off", config::rand_id() ? "on" : "off",
-        config::rotate_hwid() ? "on" : "off", config::stealth() ? "on" : "off", config::tls_enable() ? "on" : "off",
-        config::violation_enable() ? "on" : "off", config::mux_write() ? "on" : "off", mod_utf8, g_mod_status,
-        stat_color, v_stat, det_heat(), st_det.suspicious, st_det.confirmed, vs.ctx_found ? "active" : "waiting",
-        vs.require_bypass, vs.state_mode, vs.ping_mask, vs.lua_flags[0], vs.lua_flags[1], vs.fixes_applied, svc_hits,
-        profile::RULE_COUNT, svc_mask, st_det.svc_events, st_det.self_seen, st_det.total, st_det.debug_checks,
-        st_det.mem_scans, st_det.mod_enums, st_det.thread_stack, st_det.timing_probes, st_det.hwid_reads,
-        det_rate_drop(), source_name(st_det.last_source), kind_name(st_det.last_kind),
-        verdict_name(st_det.last_verdict), static_cast<unsigned long long>(st_det.last_rva),
-        (notice && notice[0]) ? "  Status: " : "", (notice && notice[0]) ? notice : "");
-    if (len > 0) {
-        DWORD written = 0;
-        WriteConsoleA(con_out, text, static_cast<DWORD>(len), &written, nullptr);
+    auto it = [](const wchar_t* k, const std::wstring& v) -> std::wstring {
+        return std::wstring(C_GRAY) + k + L" " + C_RST + C_WHITE + v + C_RST;
+    };
+    auto itb = [](const wchar_t* k, const std::wstring& v) -> std::wstring {
+        return std::wstring(C_GRAY) + k + L" " + C_RST + C_WHITE + C_BOLD + v + C_RST;
+    };
+    auto sep = []() -> std::wstring {
+        return std::wstring(C_GRAY) + L"  \u00B7  " + C_RST;
+    };
+    auto valb = [](const wchar_t* color, const std::wstring& v) -> std::wstring {
+        return std::wstring(color) + C_BOLD + v + C_RST;
+    };
+
+    std::wstring f;
+    f.reserve(4096);
+    f += L"\x1b[2J\x1b[H";
+    auto line = [&](const std::wstring& s) {
+        f += s;
+        f += C_RST;
+        f += L"\x1b[K\r\n";
+    };
+    auto row = [&](const std::wstring& s) {
+        line(L"  " + w_clip(s, W_WIDTH - 2));
+    };
+
+    // -- header band --
+    {
+        const std::wstring bg_head = g_console_color ? L"\x1b[48;5;236m" : L"";
+        const std::wstring bg_brand = g_console_color ? L"\x1b[48;5;30m" : L"";
+        const std::wstring left = bg_head + L" " + bg_brand + C_WHITE + C_BOLD + L" ORION " + C_RST + bg_head +
+            C_WHITE + C_BOLD + L"  //  RUNTIME MONITOR" + C_RST + bg_head;
+        const std::wstring right = g_console_color
+            ? (std::wstring(C_GREEN) + C_BOLD + L"\u25CF LIVE " + C_RST + bg_head)
+            : (std::wstring(C_GREEN) + C_BOLD + L"\u25CF LIVE " + C_RST);
+        const size_t used = vis_len(left) + vis_len(right);
+        const size_t gap = used < W_WIDTH ? W_WIDTH - used : 1;
+        line(left + std::wstring(gap, L' ') + right);
     }
+    {
+        row(itb(L"build", w_from_utf8(profile::CLIENT_BUILD)) + sep() +
+            it(L"pid", std::to_wstring(GetCurrentProcessId())) + sep() +
+            it(L"uptime", w_num(up_s) + L"s") + sep() + it(L"id", w_from_utf8(uid)));
+        row(itb(L"user", w_from_utf8(disp) + L" (" + w_from_utf8(user) + L")"));
+    }
+    line(L"");
+
+    // -- Luau guards --
+    {
+        const std::wstring right = vs.lua_ok
+            ? w_tag(lua_clean ? C_GREEN : C_RED, lua_clean ? L"CLEAN" : L"DETECTED")
+            : w_tag(C_AMBER, L"WAITING");
+        line(w_rail(L"LUAU GUARDS", right));
+        if (vs.lua_ok) {
+            static const wchar_t* names[3] = { L"vm-operand", L"gc-object", L"bytecode-sig" };
+            std::wstring r1 = itb(L"combined", valb(vs.ping_mask == 0x7u ? C_GREEN : C_RED, w_hex32(vs.ping_mask))) +
+                sep() + itb(L"default", valb(vs.default_vm_bits == 0x7u ? C_GREEN : C_RED, w_hex32(vs.default_vm_bits))) +
+                sep() + itb(L"actor", valb(vs.roblox_vm_bits == 0x7u ? C_GREEN : C_RED, w_hex32(vs.roblox_vm_bits))) +
+                sep() + itb(L"mode", valb(vs.state_mode < 3 ? C_WHITE : C_RED, w_hex32(vs.state_mode)));
+            row(r1);
+            std::wstring r2 = std::wstring(C_GRAY) + L"guards " + C_RST;
+            for (int i = 0; i < 3; ++i) {
+                const bool set = (vs.ping_mask & (1u << i)) != 0;
+                r2 += set ? C_GREEN : C_RED;
+                r2 += C_BOLD;
+                r2 += set ? L"\u25CF " : L"\u25CB ";
+                r2 += std::to_wstring(28 + i);
+                r2 += L" ";
+                r2 += names[i];
+                r2 += C_RST;
+                if (i < 2) r2 += L"   ";
+            }
+            r2 += sep() + it(L"context", w_hex_ptr(vs.script_context));
+            row(r2);
+            const std::wstring r3 = it(L"raw default", w_hex8(vs.lua_flags[0])) + sep() +
+                it(L"raw actor", w_hex8(vs.lua_flags[1])) + sep() +
+                it(L"fixes", valb(vs.fixes_applied ? C_AMBER : C_WHITE, w_num(vs.fixes_applied)));
+            row(r3);
+        } else {
+            row(std::wstring(C_AMBER) + L"\u25CB " + C_RST + C_WHITE +
+                L"script context not ready \u2014 waiting for a live game state" + C_RST);
+            row(it(L"default", L"n/a") + sep() + it(L"actor", L"n/a") + sep() +
+                it(L"context", L"n/a") + sep() + it(L"mode", L"n/a"));
+        }
+    }
+    line(L"");
+
+    // -- state + module --
+    {
+        line(w_rail(L"STATE / MODULE", clean ? w_tag(C_GREEN, L"CLEAN") : w_tag(C_RED, L"FLAGGED")));
+        row(itb(L"module", w_from_utf8(mod_utf8) + L" [" + w_from_utf8(g_mod_status) + L"]") + sep() +
+            it(L"err", w_hex8(g_mod_err.load(std::memory_order_acquire))));
+        row(itb(L"heat", w_num(det_heat())) + sep() +
+            itb(L"suspicious", valb(st_det.suspicious ? C_AMBER : C_WHITE, w_num(st_det.suspicious))) + sep() +
+            itb(L"confirmed", valb(st_det.confirmed ? C_RED : C_WHITE, w_num(st_det.confirmed))) + sep() +
+            itb(L"rate_drop", valb(rate_drop ? C_AMBER : C_WHITE, w_num(rate_drop))));
+    }
+    line(L"");
+
+    // -- session + heartbeat --
+    {
+        line(w_rail(L"SESSION / HEARTBEAT",
+                    vs.hb_found ? w_tag(C_GREEN, L"JOB FOUND") : w_tag(C_AMBER, L"N/A")));
+        const std::wstring ssidTxt = vs.ssid[0] ? w_from_utf8(vs.ssid) : L"n/a";
+        const std::wstring placeTxt = vs.place_id ? w_num(vs.place_id) : L"n/a";
+        row(itb(L"ssid", ssidTxt) + sep() + itb(L"place", placeTxt));
+        if (vs.hb_found) {
+            wchar_t ib[32]{}, lb[32]{};
+            if (vs.hb_int_known) swprintf_s(ib, L"%.1f ms", vs.hb_int_ms); else wcscpy_s(ib, L"n/a");
+            if (vs.hb_last_known) swprintf_s(lb, L"%.1fs", vs.hb_last_s); else wcscpy_s(lb, L"n/a");
+            row(it(L"job", w_hex_ptr(vs.hb_job)) + sep() +
+                itb(L"seq", vs.hb_seq_known ? w_num(static_cast<uint64_t>(vs.hb_seq)) : L"n/a") + sep() +
+                itb(L"interval", ib) + sep() + it(L"last", lb));
+        } else {
+            row(it(L"job", L"n/a") + sep() + it(L"seq", L"n/a") + sep() +
+                it(L"interval", L"n/a") + sep() + it(L"last", L"n/a"));
+        }
+    }
+    line(L"");
+
+    // -- hardware + stealth --
+    {
+        line(w_rail(L"HARDWARE / STEALTH", w_tag(C_BLUE, L"EMULATED")));
+        row(itb(L"hwid", w_hex8(state::seed()) + L" (" + w_from_utf8(seed_mode) + L")") + sep() +
+            it(L"rand_hwid", w_onoff(config::rand_hwid())) + sep() +
+            it(L"rand_id", w_onoff(config::rand_id())) + sep() +
+            it(L"rotate", w_onoff(config::rotate_hwid())));
+        row(it(L"stealth", w_onoff(config::stealth())) + sep() + it(L"tls", w_onoff(config::tls_enable())) + sep() +
+            it(L"violation", w_onoff(config::violation_enable())) + sep() +
+            it(L"mux_write", w_onoff(config::mux_write())));
+    }
+    line(L"");
+
+    // -- probes + services --
+    {
+        line(w_rail(L"PROBES / SERVICES", w_tag(C_BLUE, L"ACTIVE")));
+        row(itb(L"total", w_num(st_det.total)) + sep() + it(L"debug", w_num(st_det.debug_checks)) + sep() +
+            it(L"mem", w_num(st_det.mem_scans)) + sep() + it(L"modules", w_num(st_det.mod_enums)) + sep() +
+            it(L"thread/stack", w_num(st_det.thread_stack)));
+        row(it(L"timing", w_num(st_det.timing_probes)) + sep() + it(L"hwid", w_num(st_det.hwid_reads)) + sep() +
+            itb(L"svc_rules", w_num(svc_hits) + L"/" + w_num(profile::RULE_COUNT) + L" (" + w_hex32(svc_mask) + L")") +
+            sep() + it(L"svc_evt", w_num(st_det.svc_events)) + sep() + it(L"blocked", w_num(st_det.self_seen)));
+        row(itb(L"last", w_from_utf8(source_name(st_det.last_source)) + L"/" + w_from_utf8(kind_name(st_det.last_kind)) +
+            L"/" + w_from_utf8(verdict_name(st_det.last_verdict))) + sep() +
+            it(L"rva", w_hex_ptr(st_det.last_rva)));
+    }
+    line(L"");
+
+    // -- footer --
+    {
+        std::wstring statusLine = std::wstring(L"  ") + C_GRAY + C_BOLD + L"[R]" + C_RST + C_WHITE + L" refresh" + C_RST +
+            L"   " + C_GRAY + C_BOLD + L"[S]" + C_RST + C_WHITE + L" save status" + C_RST +
+            L"   " + C_GRAY + C_BOLD + L"[Q]" + C_RST + C_WHITE + L" hide" + C_RST +
+            L"   " + C_GRAY + L"\u00B7   refresh 2 Hz \u00B7 " + C_RST + w_from_utf8(profile::CLIENT_BUILD);
+        if (notice && notice[0]) {
+            statusLine += std::wstring(C_GRAY) + L"   \u00B7   " + C_RST + C_AMBER + L"\u2022 " + C_RST +
+                          C_WHITE + w_from_utf8(notice) + C_RST;
+        }
+        line(w_clip(statusLine, W_WIDTH + 2));
+    }
+
+    write_console_wide(con_out, f);
 }
 
 namespace {
@@ -842,9 +1171,14 @@ DWORD WINAPI console_thread(LPVOID) {
                                 OPEN_EXISTING, 0, nullptr);
     if (con_out != INVALID_HANDLE_VALUE) {
         DWORD mode = 0;
+        bool vt = false;
         if (GetConsoleMode(con_out, &mode)) {
-            SetConsoleMode(con_out, mode | 0x0004 /*ENABLE_VIRTUAL_TERMINAL_PROCESSING*/);
+            vt = SetConsoleMode(con_out, mode | 0x0004 /*ENABLE_VIRTUAL_TERMINAL_PROCESSING*/) != 0;
         }
+        g_console_color = vt;
+        wchar_t no_color[16]{};
+        if (GetEnvironmentVariableW(L"NO_COLOR", no_color, 16) > 0 && no_color[0] != 0) g_console_color = false;
+        configure_console_font(con_out);
     }
     if (con_in != INVALID_HANDLE_VALUE) {
         SetConsoleMode(con_in, 0x0080 /*ENABLE_EXTENDED_FLAGS*/);
@@ -860,7 +1194,7 @@ DWORD WINAPI console_thread(LPVOID) {
         render_console(con_out, notice);
         notice = "";
 
-        for (int i = 0; i < 15 && !g_console_stop.load(std::memory_order_acquire); ++i) {
+        for (int i = 0; i < 5 && !g_console_stop.load(std::memory_order_acquire); ++i) {
             if (!g_console_visible.load(std::memory_order_acquire)) {
                 i = 15;
                 break;
@@ -882,13 +1216,13 @@ DWORD WINAPI console_thread(LPVOID) {
                             break;
                         }
                         if (ch == L'r' || ch == L'R' || vk == 'R') {
-                            notice = "Refreshed.\r\n";
+                            notice = "Refreshed.";
                             i = 15;
                             break;
                         }
                         if (ch == L's' || ch == L'S' || vk == 'S') {
                             write_status("OK", 0, "manual snapshot");
-                            notice = "Saved emu_status.txt.\r\n";
+                            notice = "Saved emu_status.txt.";
                             i = 15;
                             break;
                         }
@@ -917,7 +1251,7 @@ int console_request(int open) {
             ReleaseSRWLockExclusive(&g_console_lock);
             return -2;
         }
-        SetConsoleTitleW(L"Orion Emulator Status");
+        SetConsoleTitleW(L"Orion // Runtime Monitor");
         win = GetConsoleWindow();
     }
 

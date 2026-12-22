@@ -286,24 +286,79 @@ void test_violation() {
     CHECK(base != nullptr);
     uintptr_t b = reinterpret_cast<uintptr_t>(base);
     uintptr_t sched = b + 0x10000;
-    uintptr_t job = b + 0x20000;
-    uintptr_t ctx = b + 0x30000;
-    uintptr_t slots = b + 0x70000;
+    uintptr_t jobs_arr = b + 0x11000;
+    uintptr_t job_regular = b + 0x12000;
+    uintptr_t job_hb = b + 0x13000;
+    uintptr_t ctx = b + 0x20000;
+    uintptr_t ctx_hb = b + 0x30000;
+    uintptr_t lua_def = b + 0x40000;
+    uintptr_t lua_act = b + 0x50000;
+    uintptr_t glob_def = b + 0x60000;
+    uintptr_t glob_act = b + 0x70000;
+    uintptr_t ssid_buf = b + 0x80000;
+
     *reinterpret_cast<uint64_t*>(b + profile::RAW_TASKSCHEDULER) = sched;
-    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START) = slots;
-    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START + 8) = slots + 8;
-    *reinterpret_cast<uint64_t*>(slots) = job;
-    *reinterpret_cast<uint64_t*>(job + 0x1C0) = ctx;
-    *reinterpret_cast<uint8_t*>(ctx + 0xBC4) = 1;
-    *reinterpret_cast<uint32_t*>(ctx + 0x15E8) = 5;
+    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START) = jobs_arr;
+    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START + 8) = jobs_arr + 16;
+    *reinterpret_cast<uint64_t*>(jobs_arr) = job_regular;
+    *reinterpret_cast<uint64_t*>(jobs_arr + 8) = job_hb;
+    *reinterpret_cast<uint64_t*>(job_regular + 0x1C0) = ctx;
+    *reinterpret_cast<uint64_t*>(job_hb + 0x1C0) = ctx_hb;
+    std::memcpy(reinterpret_cast<void*>(job_hb + 0x18), "Heartbeat", 9);
+    *reinterpret_cast<uint64_t*>(ctx_hb + 0x1D0) = 108608;
+    *reinterpret_cast<double*>(job_hb + 0xC8) = 0.0166;
+    *reinterpret_cast<double*>(job_hb + 0x50) = 1816.3;
+
+    auto encrypt_slot = [](uintptr_t slot, uintptr_t lua_state) {
+        const uint32_t key = static_cast<uint32_t>(slot);
+        const uint64_t raw = (static_cast<uint64_t>(static_cast<uint32_t>(lua_state >> 32) ^ key) << 32) |
+                             static_cast<uint32_t>(lua_state) ^ key;
+        *reinterpret_cast<uint64_t*>(slot) = raw;
+    };
+    encrypt_slot(ctx + 0x438, lua_def);
+    encrypt_slot(ctx + 0x758, lua_act);
+    *reinterpret_cast<uint64_t*>(lua_def + 0x20) = glob_def;
+    *reinterpret_cast<uint64_t*>(lua_act + 0x20) = glob_act;
+    *reinterpret_cast<uint32_t*>(glob_def + 0x630) = 0x00000005u;
+    *reinterpret_cast<uint32_t*>(glob_act + 0x630) = 0x00000003u;
+    *reinterpret_cast<uint32_t*>(ctx + 0x1738) = 5;
+
+    static const char kGuid[] = "4C896D31-AE53-4D68-B837-C51073F3A2C4";
+    std::memcpy(reinterpret_cast<void*>(ssid_buf), kGuid, 36);
+    *reinterpret_cast<uint64_t*>(b + 0x936CB78) = ssid_buf;
+    *reinterpret_cast<uint64_t*>(b + 0x936CB78 + 0x10) = 36;
 
     uintptr_t found = 0;
     CHECK(violation::from_heartbeat_job(b, found) && found == ctx);
+
+    violation::Snapshot s{};
+    CHECK(violation::refresh(b, s));
+    CHECK(s.ctx_found && s.lua_ok && s.script_context == ctx);
+    CHECK(s.default_vm_bits == 0x7u && s.roblox_vm_bits == 0x7u && s.ping_mask == 0x7u);
+    CHECK(s.lua_flags[0] == 0x70000005u && s.lua_flags[1] == 0x70000003u);
+    CHECK(s.state_mode == 1u);
+    CHECK(*reinterpret_cast<uint32_t*>(ctx + 0x1738) == 1u);
+    CHECK(s.fixes_applied == 3u);
+    CHECK(s.hb_found && s.hb_job == job_hb);
+    CHECK(s.hb_seq_known && s.hb_seq == 108608);
+    CHECK(s.hb_int_known && s.hb_int_ms > 16.5 && s.hb_int_ms < 16.7);
+    CHECK(s.hb_last_known && s.hb_last_s > 1816.2 && s.hb_last_s < 1816.4);
+    CHECK(std::strcmp(s.ssid, kGuid) == 0);
+
+    violation::Snapshot s2{};
+    CHECK(violation::refresh(b, s2));
+    CHECK(s2.fixes_applied == 3u);
+    CHECK(s2.ping_mask == 0x7u);
     VirtualFree(base, 0, MEM_RELEASE);
 
     violation::Snapshot vs{};
     violation::snapshot(vs);
     CHECK(!vs.ctx_found);
+
+    char status[2048]{};
+    CHECK(detlog::status_text(status, sizeof(status)) > 0);
+    CHECK(std::strstr(status, "Luau     : ctx=") != nullptr);
+    CHECK(std::strstr(status, "Heartbeat:") != nullptr);
 
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::DebugCheck, detlog::DetVerdict::Suspicious, 0x1234, 0, 0,
                 0, 0);
