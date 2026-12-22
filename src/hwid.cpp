@@ -53,6 +53,8 @@ using EnumDispDevWFn = BOOL(WINAPI*)(LPCWSTR, DWORD, PDISPLAY_DEVICEW, DWORD);
 using EnumDispDevAFn = BOOL(WINAPI*)(LPCSTR, DWORD, PDISPLAY_DEVICEA, DWORD);
 using EnumAdaptersFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, void**);
 using AdapterDescFn = HRESULT(STDMETHODCALLTYPE*)(void*, void*);
+using EnumAdapterByLuidFn = HRESULT(STDMETHODCALLTYPE*)(void*, LUID, const void*, void**);
+using EnumAdapterByPrefFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, UINT, const void*, void**);
 using CreateDxgiFn = HRESULT(WINAPI*)(const void*, void**);
 using CreateDxgi1Fn = HRESULT(WINAPI*)(const void*, void**);
 using CreateDxgi2Fn = HRESULT(WINAPI*)(UINT, const void*, void**);
@@ -1130,18 +1132,43 @@ HRESULT STDMETHODCALLTYPE dxgi_enum_adapters1(void* self, UINT idx, void** pp_ad
     return hr;
 }
 
+HRESULT STDMETHODCALLTYPE dxgi_enum_adapter_by_luid(void* self, LUID luid, const void* riid, void** pp_adapter) {
+    void* orig = g_factory_orig_vt.load(std::memory_order_acquire);
+    if (!orig) return static_cast<HRESULT>(0x80004003L);
+    auto fn = reinterpret_cast<EnumAdapterByLuidFn>(static_cast<void**>(orig)[28]);
+    HRESULT hr = fn ? fn(self, luid, riid, pp_adapter) : static_cast<HRESULT>(0x80004003L);
+    if (SUCCEEDED(hr) && pp_adapter && *pp_adapter) patch_adapter_vtable(*pp_adapter, 0);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_enum_adapter_by_pref(void* self, UINT idx, UINT pref, const void* riid,
+                                                     void** pp_adapter) {
+    void* orig = g_factory_orig_vt.load(std::memory_order_acquire);
+    if (!orig) return static_cast<HRESULT>(0x80004003L);
+    auto fn = reinterpret_cast<EnumAdapterByPrefFn>(static_cast<void**>(orig)[31]);
+    HRESULT hr = fn ? fn(self, idx, pref, riid, pp_adapter) : static_cast<HRESULT>(0x80004003L);
+    if (SUCCEEDED(hr) && pp_adapter && *pp_adapter) patch_adapter_vtable(*pp_adapter, idx);
+    return hr;
+}
+
 void patch_factory_vtable(void* obj, size_t slots) {
-    if (!obj || !config::rand_hwid()) return;
+    if (!obj || !config::rand_hwid() || slots < 14) return;
     void** vt = *reinterpret_cast<void***>(obj);
-    if (!vt || slots < 14) return;
+    if (!vt) return;
     if (vt[7] == reinterpret_cast<void*>(&dxgi_enum_adapters)) return;
     void* expected = nullptr;
     g_factory_orig_vt.compare_exchange_strong(expected, vt, std::memory_order_acq_rel);
-    auto nv = static_cast<void**>(VirtualAlloc(nullptr, slots * sizeof(void*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    // Runtime factory classes can be IDXGIFactory1..7; copy the full modern
+    // vtable so QueryInterface to newer interfaces never reads past the clone.
+    constexpr size_t kCloneSlots = 64;
+    auto nv = static_cast<void**>(
+        VirtualAlloc(nullptr, kCloneSlots * sizeof(void*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!nv) return;
-    for (size_t i = 0; i < slots; ++i) nv[i] = vt[i];
+    for (size_t i = 0; i < kCloneSlots; ++i) nv[i] = vt[i];
     nv[7] = reinterpret_cast<void*>(&dxgi_enum_adapters);
     nv[12] = reinterpret_cast<void*>(&dxgi_enum_adapters1);
+    nv[28] = reinterpret_cast<void*>(&dxgi_enum_adapter_by_luid);
+    nv[31] = reinterpret_cast<void*>(&dxgi_enum_adapter_by_pref);
     *reinterpret_cast<void***>(obj) = nv;
 }
 
