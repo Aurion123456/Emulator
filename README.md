@@ -6,6 +6,8 @@ credit to Nil(nildadev) my boy :3 and angek(angek0870)
 
 violation reader logic & c1f9 offsets adapted from the TrulyyGold awesome Violation Reader by @trulyy.gold
 
+offsets, `hyperion.hpp`, and `payload.7z` sourced from Credoxy by credosde_v (https://offsets.credosdev.lol)
+
 ## Requirements
 
 - Windows x64 + Visual Studio (C++ desktop tools: `cl`, `ml64`, `rc`, `link`, `nmake`)
@@ -21,6 +23,17 @@ powershell -ExecutionPolicy Bypass -File retarget.ps1 <decrypted exe|bin> # reta
 ```
 
 Output: `build\RobloxPlayerBeta.dll` (embeds `assets\payload.zst` as `RCDATA 101`, exports `run`).
+
+## Automated Updates
+
+`.github/workflows/check-roblox-update.yml` runs every 2 hours and checks Roblox's live and future WindowsPlayer deployments. When a build newer than `include/profile.hpp` appears, it opens an English update issue and runs the Windows update job:
+
+1. `tools/credoxy_update.py` downloads `hyperion.hpp` and `payload.7z` from the Credoxy API, verifies `payload.bin` against the header SHA-256, and downloads the matching `RobloxApp.zip` from Roblox's CDN (the same setup buckets RDD uses).
+2. `tools/make_payload.py` compresses `payload.bin` to `assets/payload.zst`; `tools/gen_profile_cpp.py` regenerates `include/profile.hpp`, `src/profile.cpp`, and `res/version.rc`.
+3. The job builds, runs unit tests and `tools/validate.py`, commits the updated artifacts to `main`, and explicitly dispatches the **Build & Release** workflow (`build.yml`) with `workflow_dispatch` (pushes made with the workflow `GITHUB_TOKEN` do not trigger `push` workflows).
+4. `build.yml` builds and validates the new `main` commit, publishes the GitHub release, and the update job closes the matching issue.
+
+Required repository secret: `CREDOXY_API_KEY` with a key for `https://offsets.credosdev.lol`. If Credoxy or the Roblox CDN does not have the matching build yet, the job exits cleanly and retries on the next scheduled run. The manual **Retarget & Build** workflow (`retarget.yml`) remains available as a fallback.
 
 ## Config & Diagnostics
 

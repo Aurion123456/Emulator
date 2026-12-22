@@ -66,7 +66,26 @@ def resolve_watermark_entry(b: bytes, text_va: int, text_raw: int, ep: int) -> i
     return ep
 
 
-def parse_hyperion_hpp(text: str, exe_path: Path | None, live_path: Path | None) -> dict:
+def resolve_watermark_payload(payload: bytes, watermark_rva: int, text_rva: int, image_size: int) -> int:
+    off = watermark_rva - text_rva
+    if (
+        0 <= off
+        and off + 19 <= len(payload)
+        and payload[off:off + 3] == b"\x48\x8d\x05"
+        and payload[off + 14] == 0xE9
+    ):
+        disp = struct.unpack_from("<i", payload, off + 15)[0]
+        target = watermark_rva + 19 + disp
+        if text_rva <= target < image_size:
+            return target
+    raise RuntimeError(
+        f"payload watermark thunk not found at RVA 0x{watermark_rva:X} (offset 0x{off:X})"
+    )
+
+
+def parse_hyperion_hpp(
+    text: str, exe_path: Path | None, live_path: Path | None, payload_path: Path | None = None
+) -> dict:
     strs = dict(re.findall(r'inline constexpr std::string_view (\w+) = "([^"]*)";', text))
     bools = dict(re.findall(r'inline constexpr bool (\w+) = (true|false);', text))
     u32s = dict(re.findall(r'inline constexpr std::uint32_t (\w+) = (0x[0-9A-Fa-f]+|\d+);', text))
@@ -124,8 +143,23 @@ def parse_hyperion_hpp(text: str, exe_path: Path | None, live_path: Path | None)
     if live_path and live_path.is_file():
         lpe = parse_pe(live_path)
         image_timestamp = lpe["timestamp"]
-        _, _, lt_raw, _ = lpe["sections"][".text"]
+        _, live_t_vsize, lt_raw, _ = lpe["sections"][".text"]
         text_head = [f"0x{b:02X}" for b in lpe["bytes"][lt_raw:lt_raw + 32]]
+        if not (exe_path and exe_path.is_file()):
+            text_vsize = live_t_vsize
+
+    if payload_path and payload_path.is_file():
+        payload_bytes = payload_path.read_bytes()
+        actual_sha = hashlib.sha256(payload_bytes).hexdigest()
+        if actual_sha.lower() != payload_sha.lower():
+            raise RuntimeError(
+                f"payload sha256 mismatch: got {actual_sha}, header says {payload_sha}"
+            )
+        if not (exe_path and exe_path.is_file()):
+            watermark_entry = int(u32s["restored_entry"], 0)
+            restored_entry = resolve_watermark_payload(
+                payload_bytes, watermark_entry, int(u32s["text_rva"], 0), int(u32s["image_size"], 0)
+            )
 
     def hx32(val: int) -> str:
         return f"0x{val:08X}"
@@ -745,7 +779,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Generate C++ profile from hyperion*.hpp or profile.rs")
     ap.add_argument("input", type=Path, help="Path to hyperion*.hpp or profile.rs")
     ap.add_argument("--exe", type=Path, default=None, help="Decrypted EXE for .text/.pdata/entry extraction")
-    ap.add_argument("--live", type=Path, default=None, help="Live EXE for IMAGE_TIMESTAMP and TEXT_HEAD")
+    ap.add_argument("--live", type=Path, default=None,
+                    help="Live packed EXE for IMAGE_TIMESTAMP, TEXT_HEAD and TEXT_VSIZE")
+    ap.add_argument("--payload", type=Path, default=None,
+                    help="Raw payload.bin for hash check and restored entry resolution")
     args = ap.parse_args()
 
     src_path = args.input.resolve()
@@ -758,7 +795,7 @@ def main() -> int:
     elif src_path.suffix == ".rs":
         data = parse_profile_rs(src_path.read_text(encoding="utf-8"))
     else:
-        data = parse_hyperion_hpp(src_path.read_text(encoding="utf-8"), args.exe, args.live)
+        data = parse_hyperion_hpp(src_path.read_text(encoding="utf-8"), args.exe, args.live, args.payload)
 
     out_hpp = cpp_root / "include" / "profile.hpp"
     out_cpp = cpp_root / "src" / "profile.cpp"
