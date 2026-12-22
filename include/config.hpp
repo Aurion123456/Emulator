@@ -17,10 +17,10 @@ inline constexpr uint32_t SSL_WRITE_EX = 0;
 
 inline constexpr bool DEBUG_LOG = false;
 inline constexpr bool DEBUG_CONSOLE = false;
-inline constexpr bool ROTATE_HWID = true;
+inline constexpr bool ROTATE_HWID = false;
 inline constexpr bool TLS_ENABLE = true;
 inline constexpr bool VIOLATION_ENABLE = true;
-inline constexpr bool STATUS_FILE = true;
+inline constexpr bool STATUS_FILE = false;
 inline constexpr bool MULTI_INSTANCE = true;
 inline constexpr bool IAT_CLEAN = true;
 // Environment switches name every bit the same way, so one list serves the
@@ -50,6 +50,8 @@ bool rand_hwid();
 bool rand_id();
 bool load_module();
 bool stealth();
+// Effective disk diagnostics switch: status_file is suppressed while stealth
+// is on so a stealthy launch leaves no snapshots behind.
 bool status_file();
 bool multi_instance();
 bool iat_clean();
@@ -60,6 +62,11 @@ const wchar_t* self_dll_name();
 bool has_hwid_seed();
 uint32_t hwid_seed();
 bool ini_loaded();
+// EMU_OBSERVE value captured before the environment is scrubbed.
+bool observe_requested();
+// Removes every EMU_* variable from the process environment block so a later
+// GetEnvironmentStringsW walk sees nothing from the config path.
+void scrub_env();
 
 // Runtime control surface handed to the module through orion::emu_api. The flag
 // table is the same one emu.ini parses, so a name accepted here is a name

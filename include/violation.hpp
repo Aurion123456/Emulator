@@ -16,6 +16,7 @@ struct Snapshot {
     uint32_t ping_mask = 0; // combined guard bits, 0x7 = clean
     uint32_t state_mode = 0; // ScriptContext state word, kept below 3
     uint32_t fixes_applied = 0;
+    uint32_t active_contexts = 0; // live ScriptContexts patched by the watchdog last tick
 
     // Session / heartbeat diagnostics.
     char ssid[37]{}; // 36-char GUID, empty when unavailable

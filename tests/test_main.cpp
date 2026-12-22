@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 namespace {
@@ -85,6 +86,14 @@ void test_config() {
     state::add_hidden_name(L"C:\\Mods\\extra.dll");
     CHECK(probes::is_self_module_name_w(L"extra.dll"));
     CHECK(probes::is_self_module_name_a("C:\\Any\\EXTRA.DLL"));
+
+    SetEnvironmentVariableW(L"EMU_UNIT_TEST", L"1");
+    SetEnvironmentVariableW(L"KEEP_UNIT_TEST", L"1");
+    config::scrub_env();
+    wchar_t ebuf[8]{};
+    CHECK(GetEnvironmentVariableW(L"EMU_UNIT_TEST", ebuf, 8) == 0);
+    CHECK(GetEnvironmentVariableW(L"KEEP_UNIT_TEST", ebuf, 8) == 1);
+    SetEnvironmentVariableW(L"KEEP_UNIT_TEST", nullptr);
     ++g_pass;
 }
 
@@ -124,6 +133,95 @@ void test_hwid() {
     ++g_pass;
 }
 
+void test_hwid_surfaces() {
+    // Machine name: same value for W/A/Ex, 15 chars DESKTOP-XXXXXXX.
+    wchar_t n1[32]{}, n2[32]{}, n3[32]{};
+    hwid::machine_name(0x12345678u, n1, 32);
+    hwid::machine_name(0x12345678u, n2, 32);
+    hwid::machine_name(0x12345679u, n3, 32);
+    CHECK(std::wcslen(n1) == 15);
+    CHECK(std::wcsncmp(n1, L"DESKTOP-", 8) == 0);
+    CHECK(std::wcscmp(n1, n2) == 0);
+    CHECK(std::wcscmp(n1, n3) != 0);
+    for (size_t i = 8; i < 15; ++i) {
+        CHECK((n1[i] >= L'0' && n1[i] <= L'9') || (n1[i] >= L'A' && n1[i] <= L'Z'));
+    }
+    wchar_t small[8]{};
+    hwid::machine_name(0x12345678u, small, 8);
+    CHECK(std::wcslen(small) == 7);
+    wchar_t one[1]{};
+    hwid::machine_name(1, one, 1);
+    CHECK(one[0] == L'\0');
+
+    // Volume serial normalisation across path spellings.
+    const uint32_t v1 = hwid::volume_serial_for(0x12345678u, L"C:\\");
+    CHECK(v1 == hwid::volume_serial_for(0x12345678u, L"c:\\"));
+    CHECK(v1 == hwid::volume_serial_for(0x12345678u, L"c:"));
+    CHECK(v1 == hwid::volume_serial_for(0x12345678u, L"\\\\?\\C:\\Users\\x"));
+    CHECK(v1 != hwid::volume_serial_for(0x12345679u, L"C:\\"));
+    CHECK(v1 != hwid::volume_serial_for(0x12345678u, L"D:\\"));
+    CHECK(hwid::volume_serial_for(0x12345678u, L"\\\\server\\share") ==
+          hwid::volume_serial_for(0x12345678u, L"\\\\?\\UNC\\SERVER\\SHARE\\deep"));
+
+    // MAC: deterministic per IfIndex, locally administered, unicast.
+    uint8_t m1[6]{}, m2[6]{}, m3[6]{};
+    hwid::adapter_mac(0x12345678u, 7, m1, sizeof(m1));
+    hwid::adapter_mac(0x12345678u, 7, m2, sizeof(m2));
+    hwid::adapter_mac(0x12345678u, 8, m3, sizeof(m3));
+    CHECK(std::memcmp(m1, m2, 6) == 0);
+    CHECK(std::memcmp(m1, m3, 6) != 0);
+    CHECK((m1[0] & 3u) == 2u);
+
+    // MachineGuid and HwProfileGuid get distinct salts.
+    CHECK(hwid::guid_salt_w(L"MachineGuid") != hwid::guid_salt_w(L"HWPROFILEGUID"));
+    CHECK(hwid::guid_salt_w(L"OtherValue") == hwid::guid_salt_w(L"MachineGuid"));
+    CHECK(hwid::guid_salt_w(L"MachineGuid") != 0);
+
+    // SMBIOS: type 1 UUID + serial, type 2 serial.
+    uint8_t buf[128]{};
+    std::memcpy(buf, "RSMB", 4);
+    uint32_t tlen = 63;
+    std::memcpy(buf + 4, &tlen, 4);
+    uint8_t* e1 = buf + 8;
+    e1[0] = 1;
+    e1[1] = 27;
+    e1[7] = 1;
+    for (size_t i = 8; i < 24; ++i) e1[i] = 0xAA;
+    std::memcpy(e1 + 27, "SERIAL123", 10);
+    uint8_t* e2 = e1 + 27 + 11; // double NUL terminates the type 1 string table
+    e2[0] = 2;
+    e2[1] = 15;
+    e2[7] = 1;
+    std::memcpy(e2 + 15, "BOARDSER", 9);
+    uint8_t orig[128]{};
+    std::memcpy(orig, buf, sizeof(buf));
+    hwid::spoof_smbios(buf, 8 + tlen, 0x12345678u);
+    bool uuid_changed = false;
+    for (size_t i = 8; i < 24; ++i) uuid_changed |= (e1[i] != 0xAA);
+    CHECK(uuid_changed);
+    CHECK((e1[14] & 0xF0) == 0x40);
+    CHECK((e1[16] & 0xC0) == 0x80);
+    CHECK(std::memcmp(e1 + 27, "SERIAL123", 9) != 0);
+    CHECK(e1[27 + 9] == 0);
+    for (size_t i = 0; i < 9; ++i) {
+        CHECK((e1[27 + i] >= '0' && e1[27 + i] <= '9') || (e1[27 + i] >= 'A' && e1[27 + i] <= 'Z'));
+    }
+    CHECK(std::memcmp(e2 + 15, "BOARDSER", 8) != 0);
+    CHECK(e2[15 + 8] == 0);
+    for (size_t i = 0; i < 8; ++i) {
+        CHECK((e2[15 + i] >= '0' && e2[15 + i] <= '9') || (e2[15 + i] >= 'A' && e2[15 + i] <= 'Z'));
+    }
+    uint8_t again[128]{};
+    std::memcpy(again, orig, sizeof(again));
+    hwid::spoof_smbios(again, 8 + tlen, 0x12345678u);
+    CHECK(std::memcmp(again, buf, 8 + tlen) == 0);
+    uint8_t other[128]{};
+    std::memcpy(other, orig, sizeof(other));
+    hwid::spoof_smbios(other, 8 + tlen, 0x12345679u);
+    CHECK(std::memcmp(other, buf, 8 + tlen) != 0);
+    ++g_pass;
+}
+
 void test_hooks() {
     const char* k1 = "PostLoginUserID";
     const char* k2 = "browserTrackerId";
@@ -133,6 +231,15 @@ void test_hooks() {
     CHECK(hooks::id_kind(&sv1) == 2);
     CHECK(hooks::id_kind(&sv2) == 1);
     CHECK(hooks::id_kind(&sv_ord) == 0);
+    const char* k3 = "SubAccountBTID";
+    const char* k4 = "LinkedUserId";
+    const char* k5 = "RandomKey";
+    hooks::Sv sv3{reinterpret_cast<const uint8_t*>(k3), std::strlen(k3)};
+    hooks::Sv sv4{reinterpret_cast<const uint8_t*>(k4), std::strlen(k4)};
+    hooks::Sv sv5{reinterpret_cast<const uint8_t*>(k5), std::strlen(k5)};
+    CHECK(hooks::id_kind(&sv3) == 1);
+    CHECK(hooks::id_kind(&sv4) == 2);
+    CHECK(hooks::id_kind(&sv5) == 0);
 
     const char* val = "123456-abcdef";
     auto out = hooks::spoof_value(1, 0x12345678u, reinterpret_cast<const uint8_t*>(val), std::strlen(val));
@@ -289,6 +396,7 @@ void test_violation() {
     uintptr_t jobs_arr = b + 0x11000;
     uintptr_t job_regular = b + 0x12000;
     uintptr_t job_hb = b + 0x13000;
+    uintptr_t job_extra = b + 0x14000;
     uintptr_t ctx = b + 0x20000;
     uintptr_t ctx_hb = b + 0x30000;
     uintptr_t lua_def = b + 0x40000;
@@ -296,14 +404,21 @@ void test_violation() {
     uintptr_t glob_def = b + 0x60000;
     uintptr_t glob_act = b + 0x70000;
     uintptr_t ssid_buf = b + 0x80000;
+    uintptr_t ctx2 = b + 0x90000;
+    uintptr_t lua_def2 = b + 0xA0000;
+    uintptr_t lua_act2 = b + 0xB0000;
+    uintptr_t glob_def2 = b + 0xC0000;
+    uintptr_t glob_act2 = b + 0xD0000;
 
     *reinterpret_cast<uint64_t*>(b + profile::RAW_TASKSCHEDULER) = sched;
     *reinterpret_cast<uint64_t*>(sched + profile::JOB_START) = jobs_arr;
-    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START + 8) = jobs_arr + 16;
+    *reinterpret_cast<uint64_t*>(sched + profile::JOB_START + 8) = jobs_arr + 24;
     *reinterpret_cast<uint64_t*>(jobs_arr) = job_regular;
     *reinterpret_cast<uint64_t*>(jobs_arr + 8) = job_hb;
+    *reinterpret_cast<uint64_t*>(jobs_arr + 16) = job_extra;
     *reinterpret_cast<uint64_t*>(job_regular + 0x1C0) = ctx;
     *reinterpret_cast<uint64_t*>(job_hb + 0x1C0) = ctx_hb;
+    *reinterpret_cast<uint64_t*>(job_extra + 0x1C0) = ctx2;
     std::memcpy(reinterpret_cast<void*>(job_hb + 0x18), "Heartbeat", 9);
     *reinterpret_cast<uint64_t*>(ctx_hb + 0x1D0) = 108608;
     *reinterpret_cast<double*>(job_hb + 0xC8) = 0.0166;
@@ -323,6 +438,14 @@ void test_violation() {
     *reinterpret_cast<uint32_t*>(glob_act + 0x630) = 0x00000003u;
     *reinterpret_cast<uint32_t*>(ctx + 0x1738) = 5;
 
+    encrypt_slot(ctx2 + 0x438, lua_def2);
+    encrypt_slot(ctx2 + 0x758, lua_act2);
+    *reinterpret_cast<uint64_t*>(lua_def2 + 0x20) = glob_def2;
+    *reinterpret_cast<uint64_t*>(lua_act2 + 0x20) = glob_act2;
+    *reinterpret_cast<uint32_t*>(glob_def2 + 0x630) = 0xB0000001u;
+    *reinterpret_cast<uint32_t*>(glob_act2 + 0x630) = 0xD0000002u;
+    *reinterpret_cast<uint32_t*>(ctx2 + 0x1738) = 9;
+
     static const char kGuid[] = "4C896D31-AE53-4D68-B837-C51073F3A2C4";
     std::memcpy(reinterpret_cast<void*>(ssid_buf), kGuid, 36);
     *reinterpret_cast<uint64_t*>(b + 0x936CB78) = ssid_buf;
@@ -338,7 +461,13 @@ void test_violation() {
     CHECK(s.lua_flags[0] == 0x70000005u && s.lua_flags[1] == 0x70000003u);
     CHECK(s.state_mode == 1u);
     CHECK(*reinterpret_cast<uint32_t*>(ctx + 0x1738) == 1u);
-    CHECK(s.fixes_applied == 3u);
+    CHECK(s.fixes_applied == 6u);
+    CHECK(s.active_contexts == 2u);
+    // Second ScriptContext is patched by the same watchdog tick; non-guard
+    // bits (bit 31 and the low word) are preserved.
+    CHECK(*reinterpret_cast<uint32_t*>(glob_def2 + 0x630) == 0xF0000001u);
+    CHECK(*reinterpret_cast<uint32_t*>(glob_act2 + 0x630) == 0xF0000002u);
+    CHECK(*reinterpret_cast<uint32_t*>(ctx2 + 0x1738) == 1u);
     CHECK(s.hb_found && s.hb_job == job_hb);
     CHECK(s.hb_seq_known && s.hb_seq == 108608);
     CHECK(s.hb_int_known && s.hb_int_ms > 16.5 && s.hb_int_ms < 16.7);
@@ -347,8 +476,20 @@ void test_violation() {
 
     violation::Snapshot s2{};
     CHECK(violation::refresh(b, s2));
-    CHECK(s2.fixes_applied == 3u);
+    CHECK(s2.fixes_applied == 6u);
     CHECK(s2.ping_mask == 0x7u);
+    CHECK(s2.active_contexts == 2u);
+
+    // Hyperion reverts a slot and the state word: the watchdog repairs both on
+    // the next tick and counts the writes.
+    *reinterpret_cast<uint32_t*>(glob_def + 0x630) = 0x00000005u;
+    *reinterpret_cast<uint32_t*>(ctx + 0x1738) = 5;
+    violation::Snapshot s3{};
+    CHECK(violation::refresh(b, s3));
+    CHECK(s3.fixes_applied == 8u);
+    CHECK(*reinterpret_cast<uint32_t*>(glob_def + 0x630) == 0x70000005u);
+    CHECK(*reinterpret_cast<uint32_t*>(ctx + 0x1738) == 1u);
+    CHECK(s3.ping_mask == 0x7u);
     VirtualFree(base, 0, MEM_RELEASE);
 
     violation::Snapshot vs{};
@@ -472,6 +613,7 @@ int main() {
     test_config();
     test_util();
     test_hwid();
+    test_hwid_surfaces();
     test_hooks();
     test_probes();
     test_services();

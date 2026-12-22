@@ -18,27 +18,85 @@ namespace {
 using RegQExAFn = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 using RegQExWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 using RegGetWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+using RegGetAFn = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPCSTR, DWORD, LPDWORD, PVOID, LPDWORD);
 using FirmwareFn = UINT(WINAPI*)(DWORD, DWORD, PVOID, DWORD);
 using AdaptersFn = ULONG(WINAPI*)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+using AdaptersInfoFn = ULONG(WINAPI*)(PIP_ADAPTER_INFO, PULONG);
 using VolInfoFn = BOOL(WINAPI*)(LPCWSTR, LPWSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPWSTR, DWORD);
+using VolInfoAFn = BOOL(WINAPI*)(LPCSTR, LPSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPSTR, DWORD);
+using VolInfoHandleFn = BOOL(WINAPI*)(HANDLE, LPWSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPWSTR, DWORD);
 using DeviceIoFn = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
 using CompNameFn = BOOL(WINAPI*)(LPWSTR, LPDWORD);
+using CompNameAFn = BOOL(WINAPI*)(LPSTR, LPDWORD);
+using CompNameExWFn = BOOL(WINAPI*)(COMPUTER_NAME_FORMAT, LPWSTR, LPDWORD);
+using CompNameExAFn = BOOL(WINAPI*)(COMPUTER_NAME_FORMAT, LPSTR, LPDWORD);
+using HwProfileWFn = BOOL(WINAPI*)(LPHW_PROFILE_INFOW);
+using HwProfileAFn = BOOL(WINAPI*)(LPHW_PROFILE_INFOA);
 using SetupIdFn = BOOL(WINAPI*)(PVOID, PVOID, PWSTR, DWORD, PDWORD);
 
 std::atomic<void*> g_reg_qexa{nullptr};
 std::atomic<void*> g_reg_qexw{nullptr};
 std::atomic<void*> g_reg_getw{nullptr};
+std::atomic<void*> g_reg_geta{nullptr};
 std::atomic<void*> g_vol_info{nullptr};
+std::atomic<void*> g_vol_info_a{nullptr};
+std::atomic<void*> g_vol_info_handle{nullptr};
 std::atomic<void*> g_device_io{nullptr};
 std::atomic<void*> g_comp_name{nullptr};
+std::atomic<void*> g_comp_name_a{nullptr};
+std::atomic<void*> g_comp_name_ex_w{nullptr};
+std::atomic<void*> g_comp_name_ex_a{nullptr};
+std::atomic<void*> g_hw_profile_w{nullptr};
+std::atomic<void*> g_hw_profile_a{nullptr};
+std::atomic<void*> g_adapters_info{nullptr};
 std::atomic<void*> g_setup_id{nullptr};
 
 constexpr uint32_t SALT_GUID = 0x4D475549u;
+constexpr uint32_t SALT_PROFILE = 0x50524F46u;
 constexpr uint32_t SALT_VOLUME = 0x564F4C31u;
 constexpr uint32_t SALT_NAME = 0x434F4D50u;
 constexpr uint32_t SALT_DISK = 0x4449534Bu;
 constexpr uint32_t SALT_SETUP = 0x53455455u;
+constexpr uint32_t SALT_MAC = 0x4D414333u;
+constexpr uint32_t SALT_SMBIOS = 0x534D4249u;
 constexpr DWORD IOCTL_STORAGE_QUERY_PROPERTY_VAL = 0x002D1400u;
+
+constexpr wchar_t PROFILE_REG_PATH[] = L"Software\\Emu4080";
+constexpr wchar_t PROFILE_SEED_VALUE[] = L"ProfileSeed";
+
+std::atomic<uint8_t> g_seed_mode{0};
+constexpr uint8_t SEED_OFF = 0;
+constexpr uint8_t SEED_EXPLICIT = 1;
+constexpr uint8_t SEED_ROTATE = 2;
+constexpr uint8_t SEED_PERSISTED = 3;
+constexpr uint8_t SEED_STABLE = 4;
+constexpr uint8_t SEED_FALLBACK = 5;
+
+bool read_profile_seed(uint32_t& out) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, PROFILE_REG_PATH, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+    DWORD data = 0;
+    DWORD kind = 0;
+    DWORD bytes = sizeof(data);
+    LSTATUS st = RegQueryValueExW(key, PROFILE_SEED_VALUE, nullptr, &kind, reinterpret_cast<BYTE*>(&data), &bytes);
+    RegCloseKey(key);
+    if (st != ERROR_SUCCESS || kind != REG_DWORD || bytes != sizeof(data) || data == 0) return false;
+    out = data;
+    return true;
+}
+
+bool write_profile_seed(uint32_t value) {
+    if (value == 0) return false;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, PROFILE_REG_PATH, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) !=
+        ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = RegSetValueExW(key, PROFILE_SEED_VALUE, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
+                                sizeof(value));
+    RegCloseKey(key);
+    return st == ERROR_SUCCESS;
+}
 
 constexpr uint64_t SRC_FIRMWARE = 1;
 constexpr uint64_t SRC_ADAPTERS = 2;
@@ -136,7 +194,30 @@ void spoof_guid_str_w(wchar_t* buf, uint32_t bytes, uint32_t salt) {
     }
 }
 
-void smbios(uint8_t* buf, size_t len) {
+void fill_alnum(uint8_t* out, size_t len, uint32_t seed_val, uint32_t salt);
+
+// Locate a 1-based SMBIOS string inside an entry's string table.
+bool smbios_string(uint8_t* entry, size_t elen, uint8_t* end, uint8_t index, uint8_t*& out, size_t& out_len) {
+    if (index == 0) return false;
+    uint8_t* p = entry + elen;
+    for (uint8_t i = 1; i <= index; ++i) {
+        if (p >= end) return false;
+        uint8_t* q = p;
+        while (q < end && *q != 0)
+            ++q;
+        if (q >= end) return false;
+        if (i == index) {
+            out = p;
+            out_len = static_cast<size_t>(q - p);
+            return out_len != 0;
+        }
+        if (q + 1 >= end || q[1] == 0) return false;
+        p = q + 1;
+    }
+    return false;
+}
+
+void smbios_impl(uint8_t* buf, size_t len, uint32_t seed_val) {
     if (!buf || len < 8) return;
     uint32_t table_len = 0;
     std::memcpy(&table_len, buf + 4, 4);
@@ -144,16 +225,26 @@ void smbios(uint8_t* buf, size_t len) {
     uint8_t* end = p + std::min<size_t>(table_len, len - 8);
 
     while (p + 4 <= end) {
-        size_t elen = p[1];
+        const uint8_t type = p[0];
+        const size_t elen = p[1];
         if (elen < 4 || p + elen > end) break;
-        if (p[0] == 1 && elen >= 24) {
-            uint32_t s = state::seed() ^ 0xA511E9B3u;
+        if (type == 1 && elen >= 24) {
+            uint32_t s = seed_val ^ 0xA511E9B3u;
             for (size_t i = 0; i < 16; ++i) {
                 if ((i & 3) == 0) util::xors(s);
                 p[8 + i] = static_cast<uint8_t>(s >> ((i & 3) * 8));
             }
             p[14] = static_cast<uint8_t>((p[14] & 0x0F) | 0x40);
             p[16] = static_cast<uint8_t>((p[16] & 0x3F) | 0x80);
+        }
+        // System / baseboard / chassis serial number strings keep their
+        // length and position, only the characters follow the profile seed.
+        if ((type == 1 || type == 2 || type == 3) && elen >= 8) {
+            uint8_t* text = nullptr;
+            size_t text_len = 0;
+            if (smbios_string(p, elen, end, p[7], text, text_len)) {
+                fill_alnum(text, text_len, seed_val, SALT_SMBIOS ^ (static_cast<uint32_t>(type) << 8));
+            }
         }
         uint8_t* scan = p + elen;
         while (scan + 1 < end && (scan[0] != 0 || scan[1] != 0)) {
@@ -232,6 +323,99 @@ uint32_t hash_wide(const wchar_t* text) {
     return h;
 }
 
+void machine_name_chars(uint32_t seed_val, uint8_t out[16]) {
+    fill_alnum(out, 15, seed_val, SALT_NAME);
+    static constexpr char kPrefix[] = "DESKTOP-";
+    std::memcpy(out, kPrefix, 8);
+    out[15] = 0;
+}
+
+wchar_t upper_ascii(wchar_t c) {
+    return (c >= L'a' && c <= L'z') ? static_cast<wchar_t>(c - 32) : c;
+}
+
+// Normalise a volume root to "X:\" (or a \\server\share\ UNC root) in upper
+// case so a path resolved from a handle and the client's literal root agree.
+size_t normalize_root(const wchar_t* root, wchar_t* out, size_t cap) {
+    if (!root || !out || cap < 2) return 0;
+    const wchar_t* p = root;
+    if (p[0] == L'\\' && p[1] == L'\\' && (p[2] == L'?' || p[2] == L'.') && p[3] == L'\\') p += 4;
+    else if (p[0] == L'\\' && p[1] == L'?' && p[2] == L'?' && p[3] == L'\\') p += 4;
+    const wchar_t* unc = nullptr;
+    if (p[0] == L'U' && p[1] == L'N' && p[2] == L'C' && p[3] == L'\\') unc = p + 4;
+    else if (p[0] == L'\\' && p[1] == L'\\') unc = p + 2;
+    if (unc) {
+        wchar_t tmp[MAX_PATH]{};
+        tmp[0] = L'\\';
+        tmp[1] = L'\\';
+        size_t n = 2;
+        for (const wchar_t* q = unc; *q && n + 1 < MAX_PATH; ++q) tmp[n++] = upper_ascii(*q);
+        size_t cut = n;
+        size_t slashes = 2;
+        for (size_t i = 2; i < n; ++i) {
+            if (tmp[i] == L'\\' && ++slashes == 4) {
+                cut = i + 1;
+                break;
+            }
+        }
+        if (cut > cap - 1) cut = cap - 1;
+        std::memcpy(out, tmp, cut * sizeof(wchar_t));
+        if (cut < cap - 1 && (cut == 0 || out[cut - 1] != L'\\')) {
+            out[cut++] = L'\\';
+        }
+        out[cut] = 0;
+        return cut;
+    }
+    if (p[0] != 0 && p[1] == L':' && cap >= 4) {
+        out[0] = upper_ascii(p[0]);
+        out[1] = L':';
+        out[2] = L'\\';
+        out[3] = 0;
+        return 3;
+    }
+    size_t n = 0;
+    while (p[n] && n + 1 < cap) {
+        out[n] = upper_ascii(p[n]);
+        ++n;
+    }
+    while (n > 1 && out[n - 1] == L'\\')
+        --n;
+    out[n] = 0;
+    return n;
+}
+
+uint32_t volume_serial_key(uint32_t seed_val, const wchar_t* root) {
+    wchar_t norm[MAX_PATH]{};
+    normalize_root(root, norm, MAX_PATH);
+    uint32_t s = seed_val ^ hash_wide(norm) ^ SALT_VOLUME;
+    util::xors(s);
+    return s;
+}
+
+void fill_mac(uint32_t seed_val, uint32_t if_index, uint8_t* mac, size_t len) {
+    if (!mac || len == 0) return;
+    uint32_t s = seed_val ^ if_index ^ SALT_MAC;
+    for (size_t j = 0; j < len; ++j) {
+        if ((j & 3) == 0) util::xors(s);
+        mac[j] = static_cast<uint8_t>(s >> ((j & 3) * 8));
+    }
+    mac[0] = static_cast<uint8_t>((mac[0] | 2u) & 0xFEu);
+}
+
+uint32_t reg_guid_salt_a(const char* name) {
+    if (!name) return SALT_GUID;
+    size_t n = 0;
+    while (name[n] != '\0') {
+        if (++n > 32) return SALT_GUID;
+    }
+    return eq_ignore_case(name, n, "HwProfileGuid", 13) ? SALT_PROFILE : SALT_GUID;
+}
+
+uint32_t reg_guid_salt_w(const wchar_t* name) {
+    if (!name) return SALT_GUID;
+    return wstr_eq_ignore_case(name, "HwProfileGuid") ? SALT_PROFILE : SALT_GUID;
+}
+
 UINT WINAPI hook_firmware(DWORD provider, DWORD id, PVOID buf, DWORD len) {
     void* real = state::firmware();
     if (!real) return 0;
@@ -239,7 +423,7 @@ UINT WINAPI hook_firmware(DWORD provider, DWORD id, PVOID buf, DWORD len) {
                 EMU_RETURN_ADDRESS(), SRC_FIRMWARE, provider, id, 0);
     UINT got = reinterpret_cast<FirmwareFn>(real)(provider, id, buf, len);
     if (config::rand_hwid() && provider == 0x52534D42u && buf && got != 0 && got <= len) {
-        smbios(static_cast<uint8_t*>(buf), got);
+        smbios_impl(static_cast<uint8_t*>(buf), got, state::seed());
     }
     return got;
 }
@@ -262,15 +446,26 @@ ULONG WINAPI hook_adapters(ULONG family, ULONG flags, PVOID reserved, PIP_ADAPTE
         uintptr_t at = reinterpret_cast<uintptr_t>(cur);
         if (at < lo || at > hi || hi - at < sizeof(IP_ADAPTER_ADDRESSES)) break;
         uint32_t n = std::min<uint32_t>(cur->PhysicalAddressLength, MAX_ADAPTER_ADDRESS_LENGTH);
-        uint32_t s =
-            state::seed() ^ cur->IfIndex ^ (cur->Ipv6IfIndex << 16) ^ (0x9E3779B9u * static_cast<uint32_t>(i + 1));
-        for (size_t j = 0; j < n; ++j) {
-            if ((j & 3) == 0) util::xors(s);
-            cur->PhysicalAddress[j] = static_cast<uint8_t>(s >> ((j & 3) * 8));
-        }
-        if (n != 0) {
-            cur->PhysicalAddress[0] = static_cast<uint8_t>((cur->PhysicalAddress[0] | 2u) & 0xFEu);
-        }
+        fill_mac(state::seed(), cur->IfIndex, cur->PhysicalAddress, n);
+        cur = cur->Next;
+    }
+    return st;
+}
+
+ULONG WINAPI hook_adapters_info(PIP_ADAPTER_INFO buf, PULONG size) {
+    ULONG cap = size ? *size : 0;
+    auto fn = reinterpret_cast<AdaptersInfoFn>(g_adapters_info.load(std::memory_order_acquire));
+    ULONG st = fn ? fn(buf, size) : static_cast<ULONG>(ERROR_INVALID_FUNCTION);
+    if (!config::rand_hwid() || st != ERROR_SUCCESS || !buf || !size || cap == 0) return st;
+    uintptr_t lo = reinterpret_cast<uintptr_t>(buf);
+    uintptr_t hi = lo + cap;
+    if (hi < lo) return st;
+    PIP_ADAPTER_INFO cur = buf;
+    for (size_t i = 0; i < 256 && cur; ++i) {
+        uintptr_t at = reinterpret_cast<uintptr_t>(cur);
+        if (at < lo || at > hi || hi - at < sizeof(IP_ADAPTER_INFO)) break;
+        uint32_t n = std::min<uint32_t>(cur->AddressLength, MAX_ADAPTER_ADDRESS_LENGTH);
+        fill_mac(state::seed(), cur->Index, cur->Address, n);
         cur = cur->Next;
     }
     return st;
@@ -282,9 +477,42 @@ BOOL WINAPI hook_vol_info(LPCWSTR root, LPWSTR vol_name, DWORD vol_len, LPDWORD 
     if (!real) return FALSE;
     BOOL ok = reinterpret_cast<VolInfoFn>(real)(root, vol_name, vol_len, serial, max_len, flags, fs_name, fs_len);
     if (config::rand_hwid() && ok && serial) {
-        uint32_t s = state::seed() ^ hash_wide(root) ^ SALT_VOLUME;
-        util::xors(s);
-        *serial = s;
+        *serial = volume_serial_key(state::seed(), root);
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_VOLUME, static_cast<uint64_t>(ok), serial ? *serial : 0, 0);
+    return ok;
+}
+
+BOOL WINAPI hook_vol_info_a(LPCSTR root, LPSTR vol_name, DWORD vol_len, LPDWORD serial, LPDWORD max_len, LPDWORD flags,
+                            LPSTR fs_name, DWORD fs_len) {
+    void* real = g_vol_info_a.load(std::memory_order_acquire);
+    if (!real) return FALSE;
+    BOOL ok = reinterpret_cast<VolInfoAFn>(real)(root, vol_name, vol_len, serial, max_len, flags, fs_name, fs_len);
+    if (config::rand_hwid() && ok && serial) {
+        wchar_t wide[MAX_PATH]{};
+        if (root) {
+            int n = MultiByteToWideChar(CP_ACP, 0, root, -1, wide, MAX_PATH);
+            if (n <= 0) wide[0] = L'\0';
+        }
+        *serial = volume_serial_key(state::seed(), wide);
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_VOLUME, static_cast<uint64_t>(ok), serial ? *serial : 0, 0);
+    return ok;
+}
+
+BOOL WINAPI hook_vol_info_handle(HANDLE file, LPWSTR vol_name, DWORD vol_len, LPDWORD serial, LPDWORD max_len,
+                                 LPDWORD flags, LPWSTR fs_name, DWORD fs_len) {
+    auto fn = reinterpret_cast<VolInfoHandleFn>(g_vol_info_handle.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    BOOL ok = fn(file, vol_name, vol_len, serial, max_len, flags, fs_name, fs_len);
+    if (config::rand_hwid() && ok && serial) {
+        wchar_t path[MAX_PATH]{};
+        DWORD n = GetFinalPathNameByHandleW(file, path, MAX_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n > 0 && n < MAX_PATH) {
+            *serial = volume_serial_key(state::seed(), path);
+        }
     }
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
                 EMU_RETURN_ADDRESS(), SRC_VOLUME, static_cast<uint64_t>(ok), serial ? *serial : 0, 0);
@@ -319,26 +547,146 @@ BOOL WINAPI hook_device_io(HANDLE device, DWORD code, LPVOID input, DWORD input_
 }
 
 BOOL WINAPI hook_comp_name(LPWSTR buf, LPDWORD size) {
-    void* real = g_comp_name.load(std::memory_order_acquire);
-    if (!real) return FALSE;
-    BOOL ok = reinterpret_cast<CompNameFn>(real)(buf, size);
-    if (config::rand_hwid() && ok && buf && size) {
-        size_t len = std::min<size_t>(*size, 31);
-        if (len != 0) {
-            uint8_t bytes[31]{};
-            fill_alnum(bytes, len, state::seed(), SALT_NAME);
-            static constexpr char prefix[] = "DESKTOP-";
-            for (size_t i = 0; i < std::min<size_t>(len, 8); ++i) {
-                bytes[i] = static_cast<uint8_t>(prefix[i]);
-            }
-            for (size_t i = 0; i < len; ++i) {
-                buf[i] = static_cast<wchar_t>(bytes[i]);
-            }
-            buf[len] = L'\0';
-        }
+    auto fn = reinterpret_cast<CompNameFn>(g_comp_name.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    DWORD cap_in = size ? *size : 0;
+    BOOL ok = fn(buf, size);
+    if (!config::rand_hwid() || !buf || !size) return ok;
+    uint8_t name[16]{};
+    machine_name_chars(state::seed(), name);
+    if (cap_in < 16) {
+        *size = 16;
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        return FALSE;
     }
+    for (size_t i = 0; i < 15; ++i)
+        buf[i] = static_cast<wchar_t>(name[i]);
+    buf[15] = L'\0';
+    *size = 15;
     detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), SRC_NAME, static_cast<uint64_t>(ok), size ? *size : 0, 0);
+                EMU_RETURN_ADDRESS(), SRC_NAME, static_cast<uint64_t>(ok), *size, 0);
+    return TRUE;
+}
+
+BOOL WINAPI hook_comp_name_a(LPSTR buf, LPDWORD size) {
+    auto fn = reinterpret_cast<CompNameAFn>(g_comp_name_a.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    DWORD cap_in = size ? *size : 0;
+    BOOL ok = fn(buf, size);
+    if (!config::rand_hwid() || !buf || !size) return ok;
+    uint8_t name[16]{};
+    machine_name_chars(state::seed(), name);
+    if (cap_in < 16) {
+        *size = 16;
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        return FALSE;
+    }
+    std::memcpy(buf, name, 16);
+    *size = 15;
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_NAME, static_cast<uint64_t>(ok), *size, 0);
+    return TRUE;
+}
+
+// 0 = hostname (same as GetComputerName), 1 = empty DNS domain, -1 = untouched.
+int machine_ex_kind(COMPUTER_NAME_FORMAT type) {
+    switch (type) {
+    case ComputerNameNetBIOS:
+    case ComputerNameDnsHostname:
+    case ComputerNamePhysicalNetBIOS:
+    case ComputerNamePhysicalDnsHostname:
+    case ComputerNameDnsFullyQualified:
+    case ComputerNamePhysicalDnsFullyQualified:
+        return 0;
+    case ComputerNameDnsDomain:
+    case ComputerNamePhysicalDnsDomain:
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+BOOL WINAPI hook_comp_name_ex_w(COMPUTER_NAME_FORMAT type, LPWSTR buf, LPDWORD size) {
+    auto fn = reinterpret_cast<CompNameExWFn>(g_comp_name_ex_w.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    DWORD cap_in = size ? *size : 0;
+    BOOL ok = fn(type, buf, size);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!config::rand_hwid() || !buf || !size) return ok;
+    const int kind = machine_ex_kind(type);
+    if (kind < 0 || (!ok && err != ERROR_BUFFER_OVERFLOW)) return ok;
+    if (kind == 1) {
+        if (cap_in < 1) {
+            *size = 1;
+            SetLastError(ERROR_BUFFER_OVERFLOW);
+            return FALSE;
+        }
+        buf[0] = L'\0';
+        *size = 0;
+        return TRUE;
+    }
+    uint8_t name[16]{};
+    machine_name_chars(state::seed(), name);
+    if (cap_in < 16) {
+        *size = 16;
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        return FALSE;
+    }
+    for (size_t i = 0; i < 15; ++i)
+        buf[i] = static_cast<wchar_t>(name[i]);
+    buf[15] = L'\0';
+    *size = 15;
+    return TRUE;
+}
+
+BOOL WINAPI hook_comp_name_ex_a(COMPUTER_NAME_FORMAT type, LPSTR buf, LPDWORD size) {
+    auto fn = reinterpret_cast<CompNameExAFn>(g_comp_name_ex_a.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    DWORD cap_in = size ? *size : 0;
+    BOOL ok = fn(type, buf, size);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!config::rand_hwid() || !buf || !size) return ok;
+    const int kind = machine_ex_kind(type);
+    if (kind < 0 || (!ok && err != ERROR_BUFFER_OVERFLOW)) return ok;
+    if (kind == 1) {
+        if (cap_in < 1) {
+            *size = 1;
+            SetLastError(ERROR_BUFFER_OVERFLOW);
+            return FALSE;
+        }
+        buf[0] = '\0';
+        *size = 0;
+        return TRUE;
+    }
+    uint8_t name[16]{};
+    machine_name_chars(state::seed(), name);
+    if (cap_in < 16) {
+        *size = 16;
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        return FALSE;
+    }
+    std::memcpy(buf, name, 16);
+    *size = 15;
+    return TRUE;
+}
+
+BOOL WINAPI hook_hw_profile_w(LPHW_PROFILE_INFOW info) {
+    auto fn = reinterpret_cast<HwProfileWFn>(g_hw_profile_w.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    BOOL ok = fn(info);
+    if (config::rand_hwid() && ok && info) {
+        spoof_guid_str_w(info->szHwProfileGuid, sizeof(info->szHwProfileGuid), SALT_PROFILE);
+    }
+    return ok;
+}
+
+BOOL WINAPI hook_hw_profile_a(LPHW_PROFILE_INFOA info) {
+    auto fn = reinterpret_cast<HwProfileAFn>(g_hw_profile_a.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    BOOL ok = fn(info);
+    if (config::rand_hwid() && ok && info) {
+        spoof_guid_str_a(reinterpret_cast<uint8_t*>(info->szHwProfileGuid), sizeof(info->szHwProfileGuid), SALT_PROFILE);
+    }
     return ok;
 }
 
@@ -376,7 +724,7 @@ LSTATUS WINAPI hook_reg_qexa(HKEY key, LPCSTR value, LPDWORD reserved, LPDWORD k
     LSTATUS st =
         real ? reinterpret_cast<RegQExAFn>(real)(key, value, reserved, kind, data, size) : ERROR_INVALID_FUNCTION;
     if (config::rand_hwid() && st == 0 && data && size && is_guid_key_a(value)) {
-        spoof_guid_str_a(data, *size, SALT_GUID);
+        spoof_guid_str_a(data, *size, reg_guid_salt_a(value));
     }
     return st;
 }
@@ -386,7 +734,7 @@ LSTATUS WINAPI hook_reg_qexw(HKEY key, LPCWSTR value, LPDWORD reserved, LPDWORD 
     LSTATUS st =
         real ? reinterpret_cast<RegQExWFn>(real)(key, value, reserved, kind, data, size) : ERROR_INVALID_FUNCTION;
     if (config::rand_hwid() && st == 0 && data && size && is_guid_key_w(value)) {
-        spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, SALT_GUID);
+        spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, reg_guid_salt_w(value));
     }
     return st;
 }
@@ -397,7 +745,18 @@ LSTATUS WINAPI hook_reg_getw(HKEY key, LPCWSTR sub_key, LPCWSTR value, DWORD fla
     LSTATUS st =
         real ? reinterpret_cast<RegGetWFn>(real)(key, sub_key, value, flags, kind, data, size) : ERROR_INVALID_FUNCTION;
     if (config::rand_hwid() && st == 0 && data && size && is_guid_key_w(value)) {
-        spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, SALT_GUID);
+        spoof_guid_str_w(reinterpret_cast<wchar_t*>(data), *size, reg_guid_salt_w(value));
+    }
+    return st;
+}
+
+LSTATUS WINAPI hook_reg_geta(HKEY key, LPCSTR sub_key, LPCSTR value, DWORD flags, LPDWORD kind, PVOID data,
+                             LPDWORD size) {
+    void* real = g_reg_geta.load(std::memory_order_acquire);
+    LSTATUS st =
+        real ? reinterpret_cast<RegGetAFn>(real)(key, sub_key, value, flags, kind, data, size) : ERROR_INVALID_FUNCTION;
+    if (config::rand_hwid() && st == 0 && data && size && is_guid_key_a(value)) {
+        spoof_guid_str_a(static_cast<uint8_t*>(data), *size, reg_guid_salt_a(value));
     }
     return st;
 }
@@ -410,6 +769,32 @@ void set_once(std::atomic<void*>& slot, uintptr_t real) {
 }
 
 } // namespace
+
+void machine_name(uint32_t seed_val, wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return;
+    uint8_t chars[16]{};
+    machine_name_chars(seed_val, chars);
+    size_t n = std::min<size_t>(15, cap - 1);
+    for (size_t i = 0; i < n; ++i)
+        out[i] = static_cast<wchar_t>(chars[i]);
+    out[n] = L'\0';
+}
+
+uint32_t volume_serial_for(uint32_t seed_val, const wchar_t* root) {
+    return volume_serial_key(seed_val, root);
+}
+
+void adapter_mac(uint32_t seed_val, uint32_t if_index, uint8_t* out, size_t len) {
+    fill_mac(seed_val, if_index, out, len);
+}
+
+uint32_t guid_salt_w(const wchar_t* name) {
+    return reg_guid_salt_w(name);
+}
+
+void spoof_smbios(uint8_t* buf, size_t len, uint32_t seed_val) {
+    smbios_impl(buf, len, seed_val);
+}
 
 bool is_guid_key_a(const char* name) {
     size_t n = 0;
@@ -439,28 +824,64 @@ uint32_t derive_seed(const uint8_t* tag, size_t tag_len, const uint8_t* material
     return folded == 0 ? 0x9E3779B9u : folded;
 }
 
+bool store_profile_seed(uint32_t value) {
+    return write_profile_seed(value);
+}
+
+const char* seed_mode() {
+    switch (g_seed_mode.load(std::memory_order_acquire)) {
+    case SEED_EXPLICIT:
+        return "explicit";
+    case SEED_ROTATE:
+        return "rotate";
+    case SEED_PERSISTED:
+        return "persisted";
+    case SEED_STABLE:
+        return "stable";
+    case SEED_FALLBACK:
+        return "fallback";
+    default:
+        return "off";
+    }
+}
+
 bool seed() {
+    g_seed_mode.store(SEED_OFF, std::memory_order_release);
     if (!config::rand_hwid() && !config::rand_id()) return true;
     uint32_t val = 0;
     if (config::has_hwid_seed()) {
         val = config::hwid_seed();
+        g_seed_mode.store(SEED_EXPLICIT, std::memory_order_release);
         state::set_seed(val);
-        detlog::trace_fmt("seed profile=0x%08X", val);
+        store_profile_seed(val);
+        detlog::trace_fmt("seed explicit=0x%08X", val);
         return true;
     }
-    if (!config::rotate_hwid() && stable_seed(val)) {
+    if (config::rotate_hwid() && rotating_seed(val)) {
+        g_seed_mode.store(SEED_ROTATE, std::memory_order_release);
         state::set_seed(val);
-        detlog::trace("seed stable");
+        store_profile_seed(val);
+        detlog::trace_fmt("seed rotate=0x%08X", val);
+        return true;
+    }
+    if (read_profile_seed(val)) {
+        g_seed_mode.store(SEED_PERSISTED, std::memory_order_release);
+        state::set_seed(val);
+        detlog::trace_fmt("seed persisted=0x%08X", val);
+        return true;
+    }
+    if (stable_seed(val)) {
+        g_seed_mode.store(SEED_STABLE, std::memory_order_release);
+        state::set_seed(val);
+        store_profile_seed(val);
+        detlog::trace_fmt("seed stable=0x%08X", val);
         return true;
     }
     if (rotating_seed(val)) {
+        g_seed_mode.store(SEED_FALLBACK, std::memory_order_release);
         state::set_seed(val);
-        detlog::trace("seed random");
-        return true;
-    }
-    detlog::trace("seed stable");
-    if (stable_seed(val)) {
-        state::set_seed(val);
+        store_profile_seed(val);
+        detlog::trace_fmt("seed fallback=0x%08X", val);
         return true;
     }
     return false;
@@ -492,6 +913,10 @@ uintptr_t wrap_import(const char* symbol, uintptr_t real) {
         state::set_adapters(reinterpret_cast<void*>(real));
         return reinterpret_cast<uintptr_t>(&hook_adapters);
     }
+    if (std::strcmp(symbol, "GetAdaptersInfo") == 0) {
+        set_once(g_adapters_info, real);
+        return reinterpret_cast<uintptr_t>(&hook_adapters_info);
+    }
     if (std::strcmp(symbol, "RegQueryValueExA") == 0) {
         set_once(g_reg_qexa, real);
         return reinterpret_cast<uintptr_t>(&hook_reg_qexa);
@@ -504,9 +929,21 @@ uintptr_t wrap_import(const char* symbol, uintptr_t real) {
         set_once(g_reg_getw, real);
         return reinterpret_cast<uintptr_t>(&hook_reg_getw);
     }
+    if (std::strcmp(symbol, "RegGetValueA") == 0) {
+        set_once(g_reg_geta, real);
+        return reinterpret_cast<uintptr_t>(&hook_reg_geta);
+    }
     if (std::strcmp(symbol, "GetVolumeInformationW") == 0) {
         set_once(g_vol_info, real);
         return reinterpret_cast<uintptr_t>(&hook_vol_info);
+    }
+    if (std::strcmp(symbol, "GetVolumeInformationA") == 0) {
+        set_once(g_vol_info_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_vol_info_a);
+    }
+    if (std::strcmp(symbol, "GetVolumeInformationByHandleW") == 0) {
+        set_once(g_vol_info_handle, real);
+        return reinterpret_cast<uintptr_t>(&hook_vol_info_handle);
     }
     if (std::strcmp(symbol, "DeviceIoControl") == 0) {
         set_once(g_device_io, real);
@@ -515,6 +952,26 @@ uintptr_t wrap_import(const char* symbol, uintptr_t real) {
     if (std::strcmp(symbol, "GetComputerNameW") == 0) {
         set_once(g_comp_name, real);
         return reinterpret_cast<uintptr_t>(&hook_comp_name);
+    }
+    if (std::strcmp(symbol, "GetComputerNameA") == 0) {
+        set_once(g_comp_name_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_comp_name_a);
+    }
+    if (std::strcmp(symbol, "GetComputerNameExW") == 0) {
+        set_once(g_comp_name_ex_w, real);
+        return reinterpret_cast<uintptr_t>(&hook_comp_name_ex_w);
+    }
+    if (std::strcmp(symbol, "GetComputerNameExA") == 0) {
+        set_once(g_comp_name_ex_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_comp_name_ex_a);
+    }
+    if (std::strcmp(symbol, "GetCurrentHwProfileW") == 0) {
+        set_once(g_hw_profile_w, real);
+        return reinterpret_cast<uintptr_t>(&hook_hw_profile_w);
+    }
+    if (std::strcmp(symbol, "GetCurrentHwProfileA") == 0) {
+        set_once(g_hw_profile_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_hw_profile_a);
     }
     if (std::strcmp(symbol, "SetupDiGetDeviceInstanceIdW") == 0) {
         set_once(g_setup_id, real);

@@ -143,6 +143,19 @@ bool sv_eq(const Sv* s, const char* want, size_t want_len) {
            std::memcmp(s->ptr, want, want_len) == 0;
 }
 
+uint8_t ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + 32) : c;
+}
+
+bool sv_ends_with_ci(const Sv* s, const char* suffix, size_t suffix_len) {
+    if (!s || reinterpret_cast<uintptr_t>(s->ptr) <= 0xFFFF || s->len < suffix_len || suffix_len == 0) return false;
+    const uint8_t* tail = s->ptr + (s->len - suffix_len);
+    for (size_t i = 0; i < suffix_len; ++i) {
+        if (ascii_lower(tail[i]) != ascii_lower(static_cast<uint8_t>(suffix[i]))) return false;
+    }
+    return true;
+}
+
 size_t WINAPI id_detour(void* object, const Sv* key, const Sv* value, uint8_t flags) {
     void* orig = g_id_orig.load(std::memory_order_acquire);
     uint32_t kind = config::rand_id() ? id_kind(key) : 0;
@@ -183,23 +196,19 @@ size_t WINAPI id_detour(void* object, const Sv* key, const Sv* value, uint8_t fl
 } // namespace
 
 uint32_t id_kind(const Sv* key) {
-    if (!key) return 0;
-    switch (key->len) {
-    case 15:
-        return sv_eq(key, "PostLoginUserID", 15) ? 2 : 0;
-    case 10:
-        return (sv_eq(key, "cookieBTID", 10) || sv_eq(key, "CookieBTID", 10)) ? 1 : 0;
-    case 14:
-        if (sv_eq(key, "AppStorageBTID", 14)) return 1;
-        if (sv_eq(key, "PreLoginUserID", 14)) return 2;
-        return 0;
-    case 16:
-        return sv_eq(key, "browserTrackerId", 16) ? 1 : 0;
-    case 18:
-        return sv_eq(key, "protocolStringBTID", 18) ? 1 : 0;
-    default:
-        return 0;
-    }
+    if (!key || !key->ptr || key->len == 0 || key->len > 64) return 0;
+    if (sv_eq(key, "PostLoginUserID", 15) || sv_eq(key, "PreLoginUserID", 14)) return 2;
+    if (sv_eq(key, "cookieBTID", 10) || sv_eq(key, "CookieBTID", 10)) return 1;
+    if (sv_eq(key, "AppStorageBTID", 14)) return 1;
+    if (sv_eq(key, "browserTrackerId", 16)) return 1;
+    if (sv_eq(key, "protocolStringBTID", 18)) return 1;
+
+    // Cover the client's other tracker/user id spellings without listing every
+    // key: any *BTID / *TrackerId is a tracker id, any *UserId is a user id.
+    if (sv_ends_with_ci(key, "BTID", 4)) return 1;
+    if (sv_ends_with_ci(key, "TrackerId", 9)) return 1;
+    if (sv_ends_with_ci(key, "UserId", 6)) return 2;
+    return 0;
 }
 
 bool hook_in(uint8_t* base) {

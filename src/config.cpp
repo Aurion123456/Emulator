@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "hwid.hpp"
 #include "module_trust.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -7,7 +8,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
+#include <string>
 #include <vector>
 
 namespace config {
@@ -41,20 +44,23 @@ std::atomic<uint32_t> g_bits{DEFAULT_BITS};
 std::atomic<bool> g_has_seed{false};
 std::atomic<uint32_t> g_hwid_seed{0};
 std::atomic<bool> g_ini_loaded{false};
+std::atomic<bool> g_observe{false};
 wchar_t g_module_dll[1024] = L"module.dll";
 wchar_t g_module_pins[1024] = L"";
 wchar_t g_self_dll_name[260] = L"";
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
+
+constexpr wchar_t REG_PATH[] = L"Software\\Emu4080";
 
 // One table for emu.ini parsing, the registry keys, the environment and the ABI
 // the module sees. Effect says whether a change reaches the live client or waits
 // for the next attach; anything applied during init (hwid, tls, stealth, module
 // load) cannot be undone from a running script.
 constexpr orion::emu_api::FlagInfo FLAGS[] = {
-    {"debug_log", BIT_DEBUG, orion::emu_api::Effect::Live, "boot.log traces and detlog JSONL"},
+    {"debug_log", BIT_DEBUG, orion::emu_api::Effect::Live, "boot.log traces and detlog JSONL (memory-only in stealth)"},
     {"debug_console", BIT_DEBUG_CONSOLE, orion::emu_api::Effect::Live, "status console window"},
-    {"status_file", BIT_STATUS_FILE, orion::emu_api::Effect::Live, "emu_status.txt snapshots"},
-    {"rotate_hwid", BIT_ROTATE, orion::emu_api::Effect::NextAttach, "random hwid every launch"},
+    {"status_file", BIT_STATUS_FILE, orion::emu_api::Effect::Live, "emu_status.txt snapshots (off in stealth)"},
+    {"rotate_hwid", BIT_ROTATE, orion::emu_api::Effect::NextAttach, "rotate stored profile seed once per launch"},
     {"rand_hwid", BIT_RAND_HWID, orion::emu_api::Effect::NextAttach, "spoof hardware identifiers"},
     {"rand_id", BIT_RAND_ID, orion::emu_api::Effect::NextAttach, "spoof session identifiers"},
     {"tls_enable", BIT_TLS, orion::emu_api::Effect::NextAttach, "TLS callback"},
@@ -127,7 +133,7 @@ bool env_bool(const wchar_t* name, bool& out) {
 
 bool reg_bool(const wchar_t* value, bool& out) {
     HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Emu4080", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_PATH, 0, KEY_READ, &key) != ERROR_SUCCESS) {
         return false;
     }
     DWORD data = 0;
@@ -144,7 +150,7 @@ bool reg_bool(const wchar_t* value, bool& out) {
 
 bool reg_str(const wchar_t* value, wchar_t* out, size_t cap, size_t& out_len) {
     HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Emu4080", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_PATH, 0, KEY_READ, &key) != ERROR_SUCCESS) {
         return false;
     }
     DWORD bytes = static_cast<DWORD>(cap * sizeof(wchar_t));
@@ -338,6 +344,12 @@ BOOL CALLBACK init_once_cb(PINIT_ONCE, PVOID, PVOID*) {
     if (env_str(L"EMU_HWID_SEED", ebuf, 260, elen)) {
         apply_seed_w(v, ebuf, elen);
     }
+    bool obs = false;
+    if (env_bool(L"EMU_OBSERVE", obs)) g_observe.store(obs, std::memory_order_release);
+
+    // The config path is read from the environment once. Wipe every EMU_* var
+    // afterwards so a later GetEnvironmentStringsW walk sees no config residue.
+    scrub_env();
 
     if (state::this_module()) {
         wchar_t self_buf[MAX_PATH]{};
@@ -515,7 +527,7 @@ bool stealth() {
     return is_on(BIT_STEALTH);
 }
 bool status_file() {
-    return is_on(BIT_STATUS_FILE);
+    return is_on(BIT_STATUS_FILE) && !is_on(BIT_STEALTH);
 }
 bool multi_instance() {
     return is_on(BIT_MULTI_INSTANCE);
@@ -543,6 +555,26 @@ uint32_t hwid_seed() {
 }
 bool ini_loaded() {
     return g_ini_loaded.load(std::memory_order_acquire);
+}
+bool observe_requested() {
+    return g_observe.load(std::memory_order_acquire);
+}
+
+void scrub_env() {
+    std::vector<std::wstring> names;
+    LPWCH block = GetEnvironmentStringsW();
+    if (block) {
+        for (const wchar_t* p = block; p && *p; p += std::wcslen(p) + 1) {
+            if (p[0] == L'=') continue;
+            if ((p[0] == L'E' || p[0] == L'e') && (p[1] == L'M' || p[1] == L'm') &&
+                (p[2] == L'U' || p[2] == L'u') && p[3] == L'_') {
+                const wchar_t* eq = std::wcschr(p, L'=');
+                if (eq && eq > p) names.emplace_back(p, static_cast<size_t>(eq - p));
+            }
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    for (const auto& name : names) SetEnvironmentVariableW(name.c_str(), nullptr);
 }
 
 size_t flag_count() {
@@ -575,6 +607,10 @@ int seed_set(const char* profile) {
     apply_seed_w(v, wbuf, static_cast<size_t>(wlen - 1));
     g_has_seed.store(v.has_hwid_seed, std::memory_order_release);
     g_hwid_seed.store(v.hwid_seed, std::memory_order_release);
+    if (v.has_hwid_seed) {
+        state::set_seed(v.hwid_seed);
+        hwid::store_profile_seed(v.hwid_seed);
+    }
     return 1;
 }
 

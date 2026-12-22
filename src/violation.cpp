@@ -4,6 +4,7 @@
 #include "state.hpp"
 #include "win.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cwchar>
@@ -34,6 +35,9 @@ constexpr size_t LUA_STATE_GLOBAL = 0x20;
 constexpr size_t GLOBAL_DET_FLAGS = 0x630;
 constexpr uint32_t GUARD_BITS = 0x7;
 constexpr uint32_t GUARD_SHIFT = 28;
+constexpr uint32_t GUARD_MASK = GUARD_BITS << GUARD_SHIFT;
+constexpr DWORD WATCH_ACTIVE_MS = 20; // 50 Hz while a ScriptContext is live
+constexpr DWORD WATCH_IDLE_MS = 250;  // slow poll while waiting for the first context
 
 constexpr size_t HB_LAST = 0x50;
 constexpr size_t HB_INTERVAL = 0xC8;
@@ -42,6 +46,8 @@ constexpr uintptr_t SSID_STRING = 0x936CB78;
 constexpr uintptr_t SSID_STRING_ALT = 0x93B0178;
 
 std::atomic<uint32_t> g_fixes_applied{0};
+std::atomic<uint64_t> g_place_cache{UINT64_MAX};
+std::atomic<uint64_t> g_last_active_ms{0};
 SRWLOCK g_snapshot_lock = SRWLOCK_INIT;
 Snapshot g_snapshot{};
 
@@ -129,17 +135,46 @@ struct LuauProbe {
     uint32_t combined = 0;
 };
 
-LuauProbe probe_context(uintptr_t sc) {
-    LuauProbe p;
-    if (!is_ptr(sc)) return p;
-    p.default_slot = read_state_slot(sc + LUA_STATE_SLOTS[0]);
-    if (!p.default_slot.ok) return p;
-    p.actor_slot = read_state_slot(sc + LUA_STATE_SLOTS[1]);
-    p.actor_ok = p.actor_slot.ok;
-    p.ok = true;
-    p.script_context = sc;
-    p.combined = p.actor_ok ? (p.default_slot.bits & p.actor_slot.bits) : p.default_slot.bits;
-    return p;
+bool probe_context(uintptr_t sc, LuauProbe& out) {
+    out = LuauProbe{};
+    if (!is_ptr(sc)) return false;
+    out.default_slot = read_state_slot(sc + LUA_STATE_SLOTS[0]);
+    if (!out.default_slot.ok) return false;
+    out.actor_slot = read_state_slot(sc + LUA_STATE_SLOTS[1]);
+    out.actor_ok = out.actor_slot.ok;
+    out.ok = true;
+    out.script_context = sc;
+    out.combined = out.actor_ok ? (out.default_slot.bits & out.actor_slot.bits) : out.default_slot.bits;
+    return true;
+}
+
+uint32_t fix_state_mode(uintptr_t sc);
+
+// Collect every distinct ScriptContext reachable from the job list so a place
+// change or a freshly created actor VM is patched on the next watchdog tick,
+// not only the lowest-guard context the reader would pick.
+void collect_contexts(const std::vector<uintptr_t>& jobs, std::vector<LuauProbe>& out) {
+    out.clear();
+    std::vector<uintptr_t> candidates;
+    candidates.reserve(jobs.size());
+    for (uintptr_t job : jobs) {
+        if (!is_ptr(job)) continue;
+        uint64_t sc = 0;
+        if (!read_u64(job + JOB_SCRIPT_CONTEXT, sc) || !is_ptr(sc)) continue;
+        const uintptr_t ctx = static_cast<uintptr_t>(sc);
+        if (std::find(candidates.begin(), candidates.end(), ctx) == candidates.end()) candidates.push_back(ctx);
+    }
+    out.reserve(candidates.size());
+    for (uintptr_t ctx : candidates) {
+        LuauProbe cand;
+        if (probe_context(ctx, cand)) {
+            out.push_back(cand);
+        } else {
+            // Even when the lua slot is momentarily unreadable, repair a bad
+            // state word so the next probe can pick the context up.
+            fix_state_mode(ctx);
+        }
+    }
 }
 
 bool read_jobs(uintptr_t base, std::vector<uintptr_t>& jobs) {
@@ -162,31 +197,30 @@ bool read_jobs(uintptr_t base, std::vector<uintptr_t>& jobs) {
 }
 
 LuauProbe probe_luau(const std::vector<uintptr_t>& jobs) {
+    std::vector<LuauProbe> contexts;
+    collect_contexts(jobs, contexts);
     LuauProbe best;
-    for (uintptr_t job : jobs) {
-        if (!is_ptr(job)) continue;
-        uint64_t sc = 0;
-        if (!read_u64(job + JOB_SCRIPT_CONTEXT, sc) || !is_ptr(sc)) continue;
-        const LuauProbe cand = probe_context(static_cast<uintptr_t>(sc));
-        if (!cand.ok) continue;
+    for (const auto& cand : contexts) {
         if (!best.ok || cand.combined < best.combined) best = cand;
     }
     return best;
 }
 
-void fix_state_mode(uintptr_t sc, uint32_t& out_mode) {
+uint32_t fix_state_mode(uintptr_t sc) {
     uint32_t mode = 0;
-    if (!read_u32(sc + STATE_MODE, mode)) return;
-    if (mode >= 3 && write_u32(sc + STATE_MODE, 1)) {
-        mode = 1;
+    if (!read_u32(sc + STATE_MODE, mode)) return 0;
+    if (mode >= 3 && mode <= 16 && write_u32(sc + STATE_MODE, 1)) {
         g_fixes_applied.fetch_add(1, std::memory_order_relaxed);
+        return 1;
     }
-    out_mode = mode;
+    return mode;
 }
 
 void fix_slot(StateSlot& s) {
     if (!s.ok) return;
-    const uint32_t wanted = s.flags | (GUARD_BITS << GUARD_SHIFT);
+    // Only the three guard bits change: every other flag including bit 31 and
+    // any low-word flags stays exactly as observed on the live global state.
+    const uint32_t wanted = (s.flags & ~GUARD_MASK) | GUARD_MASK;
     if (wanted == s.flags) return;
     if (!write_u32(s.global + GLOBAL_DET_FLAGS, wanted)) return;
     s.flags = wanted;
@@ -326,18 +360,32 @@ void publish(const Snapshot& s) {
     ReleaseSRWLockExclusive(&g_snapshot_lock);
 }
 
-void tick() {
+bool tick() {
     Snapshot s;
-    refresh(reinterpret_cast<uintptr_t>(state::base()), s);
+    const bool active = refresh(reinterpret_cast<uintptr_t>(state::base()), s);
+    if (active) g_last_active_ms.store(GetTickCount64(), std::memory_order_release);
     publish(s);
+    return active;
 }
 
 DWORD WINAPI fixer_thread(LPVOID) {
     state::add_hidden_tid(GetCurrentThreadId());
     for (;;) {
-        tick();
-        Sleep(250);
+        const bool active = tick();
+        const uint64_t last = g_last_active_ms.load(std::memory_order_acquire);
+        // Stay at the fast poll for a short grace window after a context
+        // vanishes so a place change / VM swap is caught immediately.
+        const bool grace = last != 0 && (GetTickCount64() - last) < 3000;
+        Sleep((active || grace) ? WATCH_ACTIVE_MS : WATCH_IDLE_MS);
     }
+}
+
+uint64_t cached_place_id() {
+    uint64_t v = g_place_cache.load(std::memory_order_acquire);
+    if (v != UINT64_MAX) return v;
+    v = parse_place_id(GetCommandLineW());
+    g_place_cache.store(v, std::memory_order_release);
+    return v;
 }
 
 } // namespace
@@ -346,24 +394,38 @@ bool refresh(uintptr_t base, Snapshot& out) {
     Snapshot next;
     if (base != 0) {
         std::vector<uintptr_t> jobs;
-        if (read_jobs(base, jobs)) read_heartbeat(jobs, next);
+        const bool jobs_ok = read_jobs(base, jobs);
+        if (jobs_ok) read_heartbeat(jobs, next);
         read_ssid(base, next.ssid);
-        next.place_id = parse_place_id(GetCommandLineW());
+        next.place_id = cached_place_id();
 
-        LuauProbe probe = probe_luau(jobs);
-        if (probe.ok) {
-            fix_state_mode(probe.script_context, next.state_mode);
-            fix_slot(probe.default_slot);
-            fix_slot(probe.actor_slot);
+        std::vector<LuauProbe> contexts;
+        if (jobs_ok) collect_contexts(jobs, contexts);
+        next.active_contexts = static_cast<uint32_t>(contexts.size());
+        if (!contexts.empty()) {
+            size_t best = 0;
+            for (size_t i = 1; i < contexts.size(); ++i) {
+                if (contexts[i].combined < contexts[best].combined) best = i;
+            }
+            uint32_t best_mode = 0;
+            for (size_t i = 0; i < contexts.size(); ++i) {
+                LuauProbe& c = contexts[i];
+                const uint32_t mode = fix_state_mode(c.script_context);
+                fix_slot(c.default_slot);
+                fix_slot(c.actor_slot);
+                c.combined = c.actor_ok ? (c.default_slot.bits & c.actor_slot.bits) : c.default_slot.bits;
+                if (i == best) best_mode = mode;
+            }
+            const LuauProbe& top = contexts[best];
             next.ctx_found = true;
-            next.script_context = probe.script_context;
+            next.script_context = top.script_context;
             next.lua_ok = true;
-            next.lua_flags[0] = probe.default_slot.flags;
-            next.lua_flags[1] = probe.actor_ok ? probe.actor_slot.flags : 0;
-            next.default_vm_bits = probe.default_slot.bits;
-            next.roblox_vm_bits = probe.actor_ok ? probe.actor_slot.bits : probe.default_slot.bits;
-            next.ping_mask = probe.actor_ok ? (probe.default_slot.bits & probe.actor_slot.bits)
-                                            : probe.default_slot.bits;
+            next.state_mode = best_mode;
+            next.lua_flags[0] = top.default_slot.flags;
+            next.lua_flags[1] = top.actor_ok ? top.actor_slot.flags : 0;
+            next.default_vm_bits = top.default_slot.bits;
+            next.roblox_vm_bits = top.actor_ok ? top.actor_slot.bits : top.default_slot.bits;
+            next.ping_mask = top.actor_ok ? (top.default_slot.bits & top.actor_slot.bits) : top.default_slot.bits;
         } else {
             uintptr_t ctx = 0;
             if (from_heartbeat_job(base, ctx)) {

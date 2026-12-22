@@ -1,5 +1,6 @@
 #include "detlog.hpp"
 #include "config.hpp"
+#include "hwid.hpp"
 #include "profile.hpp"
 #include "services.hpp"
 #include "state.hpp"
@@ -28,7 +29,6 @@ constexpr uint32_t K_RATE_MASK = 1u << static_cast<uint32_t>(DetKind::TimingProb
 constexpr uint64_t K_LOG_LIMIT = 64ULL * 1024 * 1024;
 constexpr size_t K_LOG_FILES = 4;
 constexpr uint64_t K_BOOT_LIMIT = 4ULL * 1024 * 1024;
-constexpr const wchar_t* K_SECTION_SDDL = L"D:(A;;GA;;;OW)(A;;GR;;;WD)";
 
 std::atomic<bool> g_active{false};
 std::atomic<int64_t> g_freq{0};
@@ -69,12 +69,13 @@ struct Globals {
 Globals g_sink;
 
 bool env_observe() {
-    wchar_t buf[4]{};
-    DWORD n = GetEnvironmentVariableW(L"EMU_OBSERVE", buf, 4);
-    return n == 1 && buf[0] == L'1';
+    return config::observe_requested();
 }
 
 bool observe_armed() {
+    // The observer event is only probed outside stealth: a stealthy launch
+    // never touches the named object namespace.
+    if (config::stealth()) return false;
     HANDLE h = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\RobloxObserve");
     if (!h) return false;
     CloseHandle(h);
@@ -314,8 +315,10 @@ bool enabled() {
 }
 
 void det_init() {
-    bool want_log = enabled();
-    bool want = want_log || observe() || config::debug_console();
+    // In stealth mode diagnostics are memory-only: no boot.log, no detlog JSONL
+    // and no named section. The in-memory ring still feeds the debug console.
+    const bool want_log = enabled() && !config::stealth();
+    const bool want = enabled() || observe() || config::debug_console();
     g_active.store(want, std::memory_order_release);
     if (!want) return;
 
@@ -335,19 +338,10 @@ void det_init() {
     g.dir_len = dlen;
     g.base = reinterpret_cast<uintptr_t>(state::base());
 
-    wchar_t name[96]{};
-    swprintf_s(name, L"Local\\RobloxDetLog_%lu", GetCurrentProcessId());
-
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(K_SECTION_SDDL, SDDL_REVISION_1, &sa.lpSecurityDescriptor,
-                                                              nullptr)) {
-        sa.lpSecurityDescriptor = nullptr;
-    }
-
-    g.map = CreateFileMappingW(INVALID_HANDLE_VALUE, sa.lpSecurityDescriptor ? &sa : nullptr, PAGE_READWRITE, 0,
-                               static_cast<DWORD>(K_SECTION_SIZE), name);
-    if (sa.lpSecurityDescriptor) LocalFree(sa.lpSecurityDescriptor);
+    // Anonymous section: nothing shows up in the object namespace or handle
+    // enumeration, and the diagnostics stay in this process.
+    g.map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                               static_cast<DWORD>(K_SECTION_SIZE), nullptr);
 
     if (g.map) {
         void* view = MapViewOfFile(g.map, FILE_MAP_ALL_ACCESS, 0, 0, K_SECTION_SIZE);
@@ -476,7 +470,7 @@ void det(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, u
 }
 
 void trace(const char* text) {
-    if (!enabled() || !text) return;
+    if (!enabled() || config::stealth() || !text) return;
     size_t len = 0;
     const wchar_t* d = state::dir(len);
     write_trace_impl(d, len, text);
@@ -494,6 +488,9 @@ void trace_fmt(const char* fmt, ...) {
 
 void fatal(const char* text) {
     if (!text) return;
+    // Stealth mode leaves no boot.log or %TEMP%\\emu_boot.log behind; the
+    // failure code and stage remain available through the in-memory status API.
+    if (config::stealth()) return;
     if (g_sink.log && g_sink.log != INVALID_HANDLE_VALUE) {
         FlushFileBuffers(g_sink.log);
     }
@@ -577,8 +574,6 @@ int format_status(char* out, size_t cap, const char* stage, uint32_t code, const
     char mod_utf8[MAX_PATH]{};
     format_module_utf8(mod_utf8, sizeof(mod_utf8));
 
-    const char* seed_mode = config::has_hwid_seed() ? "profile" : (config::rotate_hwid() ? "random" : "stable");
-
     violation::Snapshot vs{};
     violation::snapshot(vs);
     Stats st_det{};
@@ -600,25 +595,26 @@ int format_status(char* out, size_t cap, const char* stage, uint32_t code, const
         "Build    : %s\r\n"
         "PID      : %lu\r\n"
         "BootTime : %llu ms\r\n"
-        "Config   : emu.ini=%s debug_log=%s rotate_hwid=%s tls=%s violation=%s stealth=%s\r\n"
+        "Config   : emu.ini=%s debug_log=%s status_file=%s rotate_hwid=%s tls=%s violation=%s stealth=%s\r\n"
         "HWIDSeed : 0x%08X (%s)\r\n"
         "Module   : %s (%s, err=%lu)\r\n"
         "Checker  : stat=%s heat=%u susp=%u conf=%u svc_hits=%u (mask=0x%X)\r\n"
-        "Luau     : ctx=%s lua=%s mode=0x%X bits=0x%X defaultVm=0x%X robloxVm=0x%X flags=[0x%08X, 0x%08X] fixes=%u\r\n"
+        "Luau     : ctx=%s lua=%s mode=0x%X bits=0x%X defaultVm=0x%X robloxVm=0x%X flags=[0x%08X, 0x%08X] fixes=%u ctxs=%u\r\n"
         "Session  : ssid=%s place=%s\r\n"
         "Heartbeat: job=%s seq=%s int=%s last=%s\r\n"
         "Probes   : total=%u self=%u dbg=%u mem=%u mod=%u thr=%u time=%u hwid=%u\r\n",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, stage ? stage : "UNKNOWN", code,
         (detail && detail[0] != '\0') ? " - " : "", (detail && detail[0] != '\0') ? detail : "", profile::CLIENT_BUILD,
         GetCurrentProcessId(), static_cast<unsigned long long>(boot_ms()), config::ini_loaded() ? "loaded" : "default",
-        config::debug_log() ? "on" : "off", config::rotate_hwid() ? "on" : "off", config::tls_enable() ? "on" : "off",
-        config::violation_enable() ? "on" : "off", config::stealth() ? "on" : "off", state::seed(), seed_mode, mod_utf8,
-        g_mod_status, static_cast<unsigned long>(g_mod_err.load(std::memory_order_acquire)), v_stat, det_heat(),
-        st_det.suspicious, st_det.confirmed, svc_hits, svc_mask, ctx_txt, vs.lua_ok ? "ok" : "waiting",
-        vs.state_mode, vs.ping_mask, vs.default_vm_bits, vs.roblox_vm_bits, vs.lua_flags[0], vs.lua_flags[1],
-        vs.fixes_applied, ssid_txt, place_txt, hb_job_txt, hb_seq_txt, hb_int_txt, hb_last_txt, st_det.total,
-        st_det.self_seen, st_det.debug_checks, st_det.mem_scans, st_det.mod_enums, st_det.thread_stack,
-        st_det.timing_probes, st_det.hwid_reads);
+        config::debug_log() ? "on" : "off", config::status_file() ? "on" : "off", config::rotate_hwid() ? "on" : "off",
+        config::tls_enable() ? "on" : "off", config::violation_enable() ? "on" : "off",
+        config::stealth() ? "on" : "off", state::seed(), hwid::seed_mode(), mod_utf8, g_mod_status,
+        static_cast<unsigned long>(g_mod_err.load(std::memory_order_acquire)), v_stat, det_heat(), st_det.suspicious,
+        st_det.confirmed, svc_hits, svc_mask, ctx_txt, vs.lua_ok ? "ok" : "waiting", vs.state_mode, vs.ping_mask,
+        vs.default_vm_bits, vs.roblox_vm_bits, vs.lua_flags[0], vs.lua_flags[1], vs.fixes_applied, vs.active_contexts,
+        ssid_txt, place_txt, hb_job_txt, hb_seq_txt, hb_int_txt, hb_last_txt, st_det.total, st_det.self_seen,
+        st_det.debug_checks, st_det.mem_scans, st_det.mod_enums, st_det.thread_stack, st_det.timing_probes,
+        st_det.hwid_reads);
 }
 } // namespace
 
@@ -974,8 +970,6 @@ void render_console(HANDLE con_out, const char* notice) {
     char mod_utf8[MAX_PATH]{};
     format_module_utf8(mod_utf8, sizeof(mod_utf8));
 
-    const char* seed_mode = config::has_hwid_seed() ? "profile" : (config::rotate_hwid() ? "random" : "stable");
-
     violation::Snapshot vs{};
     violation::snapshot(vs);
     Stats st_det{};
@@ -1018,8 +1012,8 @@ void render_console(HANDLE con_out, const char* notice) {
     {
         const std::wstring bg_head = g_console_color ? L"\x1b[48;5;236m" : L"";
         const std::wstring bg_brand = g_console_color ? L"\x1b[48;5;30m" : L"";
-        const std::wstring left = bg_head + L" " + bg_brand + C_WHITE + C_BOLD + L" ORION " + C_RST + bg_head +
-            C_WHITE + C_BOLD + L"  //  RUNTIME MONITOR" + C_RST + bg_head;
+        const std::wstring left = bg_head + L" " + bg_brand + C_WHITE + C_BOLD + L" RUNTIME " + C_RST + bg_head +
+            C_WHITE + C_BOLD + L"  //  MONITOR" + C_RST + bg_head;
         const std::wstring right = g_console_color
             ? (std::wstring(C_GREEN) + C_BOLD + L"\u25CF LIVE " + C_RST + bg_head)
             : (std::wstring(C_GREEN) + C_BOLD + L"\u25CF LIVE " + C_RST);
@@ -1064,7 +1058,8 @@ void render_console(HANDLE con_out, const char* notice) {
             row(r2);
             const std::wstring r3 = it(L"raw default", w_hex8(vs.lua_flags[0])) + sep() +
                 it(L"raw actor", w_hex8(vs.lua_flags[1])) + sep() +
-                it(L"fixes", valb(vs.fixes_applied ? C_AMBER : C_WHITE, w_num(vs.fixes_applied)));
+                itb(L"contexts", w_num(vs.active_contexts)) + sep() +
+                itb(L"fixes", valb(vs.fixes_applied ? C_AMBER : C_WHITE, w_num(vs.fixes_applied)));
             row(r3);
         } else {
             row(std::wstring(C_AMBER) + L"\u25CB " + C_RST + C_WHITE +
@@ -1111,7 +1106,7 @@ void render_console(HANDLE con_out, const char* notice) {
     // -- hardware + stealth --
     {
         line(w_rail(L"HARDWARE / STEALTH", w_tag(C_BLUE, L"EMULATED")));
-        row(itb(L"hwid", w_hex8(state::seed()) + L" (" + w_from_utf8(seed_mode) + L")") + sep() +
+        row(itb(L"hwid", w_hex8(state::seed()) + L" (" + w_from_utf8(hwid::seed_mode()) + L")") + sep() +
             it(L"rand_hwid", w_onoff(config::rand_hwid())) + sep() +
             it(L"rand_id", w_onoff(config::rand_id())) + sep() +
             it(L"rotate", w_onoff(config::rotate_hwid())));
@@ -1221,8 +1216,12 @@ DWORD WINAPI console_thread(LPVOID) {
                             break;
                         }
                         if (ch == L's' || ch == L'S' || vk == 'S') {
-                            write_status("OK", 0, "manual snapshot");
-                            notice = "Saved emu_status.txt.";
+                            if (config::status_file()) {
+                                write_status("OK", 0, "manual snapshot");
+                                notice = "Saved emu_status.txt.";
+                            } else {
+                                notice = config::stealth() ? "Status file disabled in stealth." : "Status file disabled.";
+                            }
                             i = 15;
                             break;
                         }
@@ -1251,7 +1250,7 @@ int console_request(int open) {
             ReleaseSRWLockExclusive(&g_console_lock);
             return -2;
         }
-        SetConsoleTitleW(L"Orion // Runtime Monitor");
+        SetConsoleTitleW(L"Runtime Monitor");
         win = GetConsoleWindow();
     }
 

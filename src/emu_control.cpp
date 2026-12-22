@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "detlog.hpp"
 #include "profile.hpp"
+#include "state.hpp"
 #include "win.hpp"
 
 #include <cstring>
@@ -45,7 +46,7 @@ int api_flag_set(const char* name, int value) {
 }
 
 uint32_t api_seed() {
-    return config::hwid_seed();
+    return state::seed();
 }
 
 int api_seed_set(const char* profile) {
