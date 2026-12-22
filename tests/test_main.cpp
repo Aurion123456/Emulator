@@ -298,6 +298,9 @@ void test_probes() {
     CHECK(probes::wrapper_for("GetFileAttributesExW") != 0);
     CHECK(probes::wrapper_for("CreateFileW") != 0);
     CHECK(probes::wrapper_for("CreateFile2") != 0);
+    CHECK(probes::wrapper_for("NtQueryDirectoryFile") != 0);
+    CHECK(probes::wrapper_for("ZwQueryDirectoryFile") != 0);
+    CHECK(probes::wrapper_for("NtQueryDirectoryFileEx") != 0);
     CHECK(probes::wrapper_for("QueryUnbiasedInterruptTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimePreciseAsFileTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimeAsFileTime") != 0);

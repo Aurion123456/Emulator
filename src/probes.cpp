@@ -109,6 +109,13 @@ struct ClientId {
     HANDLE UniqueProcess;
     HANDLE UniqueThread;
 };
+struct IoStatusBlock {
+    union {
+        NTSTATUS Status;
+        PVOID Pointer;
+    };
+    ULONG_PTR Information;
+};
 using NtOpenThreadFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ClientId*);
 using NtOpenProcessFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ClientId*);
 using NtThreadOpFn = NTSTATUS(NTAPI*)(HANDLE, PULONG);
@@ -130,6 +137,10 @@ using FileAttrExAFn = BOOL(WINAPI*)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
 using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CreateFile2Fn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, DWORD, PVOID);
+using NtQueryDirFn = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID, PVOID, IoStatusBlock*, PVOID, ULONG, ULONG, BOOLEAN,
+                                     PVOID, BOOLEAN);
+using NtQueryDirExFn = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID, PVOID, IoStatusBlock*, PVOID, ULONG, ULONG, ULONG,
+                                       PVOID);
 
 struct NtAnsiString {
     USHORT Length;
@@ -272,6 +283,8 @@ std::atomic<void*> g_file_attr_ex_a{nullptr};
 std::atomic<void*> g_create_file_w{nullptr};
 std::atomic<void*> g_create_file_a{nullptr};
 std::atomic<void*> g_create_file2{nullptr};
+std::atomic<void*> g_nt_querydir{nullptr};
+std::atomic<void*> g_nt_querydir_ex{nullptr};
 
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
@@ -1795,6 +1808,136 @@ HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD disp, 
     return fn ? fn(name, access, share, disp, params) : INVALID_HANDLE_VALUE;
 }
 
+constexpr NTSTATUS STATUS_NO_MORE_FILES_VAL = static_cast<NTSTATUS>(0x80000006L);
+
+uint32_t load_u32(const uint8_t* p) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+void store_u32(uint8_t* p, uint32_t v) {
+    std::memcpy(p, &v, sizeof(v));
+}
+
+bool dir_entry_layout(ULONG cls, ULONG& name_len_off, ULONG& name_off) {
+    switch (cls) {
+    case 1: // FileDirectoryInformation
+        name_len_off = 60;
+        name_off = 64;
+        return true;
+    case 2: // FileFullDirectoryInformation
+        name_len_off = 60;
+        name_off = 68;
+        return true;
+    case 3: // FileBothDirectoryInformation
+        name_len_off = 60;
+        name_off = 94;
+        return true;
+    case 12: // FileNamesInformation
+        name_len_off = 8;
+        name_off = 12;
+        return true;
+    case 37: // FileIdBothDirectoryInformation
+        name_len_off = 60;
+        name_off = 104;
+        return true;
+    case 38: // FileIdFullDirectoryInformation
+        name_len_off = 60;
+        name_off = 80;
+        return true;
+    case 60: // FileIdExtdDirectoryInformation
+        name_len_off = 60;
+        name_off = 88;
+        return true;
+    default:
+        return false;
+    }
+}
+
+void filter_dir_buffer(void* buffer, ULONG& bytes, ULONG cls) {
+    ULONG len_off = 0;
+    ULONG name_off = 0;
+    if (!dir_entry_layout(cls, len_off, name_off) || !buffer || bytes == 0) return;
+    auto* base = static_cast<uint8_t*>(buffer);
+    ULONG pos = 0;
+    ULONG prev = 0;
+    bool has_prev = false;
+    while (pos < bytes) {
+        if (name_off + 2 > bytes - pos) break;
+        uint32_t next = load_u32(base + pos);
+        if (next != 0) {
+            if (next < name_off + 2 || next > bytes - pos) break;
+        }
+        ULONG rec_size = next ? next : (bytes - pos);
+        uint32_t name_len = load_u32(base + pos + len_off);
+        bool hidden = false;
+        if (name_len <= rec_size - name_off && name_len <= 510 && (name_len & 1u) == 0) {
+            wchar_t tmp[256]{};
+            size_t chars = name_len / 2;
+            if (chars > 0 && chars < 256) {
+                std::memcpy(tmp, base + pos + name_off, chars * sizeof(wchar_t));
+                tmp[chars] = L'\0';
+                hidden = hidden_file_w(tmp);
+            }
+        }
+        if (hidden) {
+            if (!has_prev) {
+                if (next == 0) {
+                    bytes = 0;
+                    return;
+                }
+                ULONG remain = bytes - next;
+                std::memmove(base, base + next, remain);
+                bytes = remain;
+                continue;
+            }
+            if (next == 0) {
+                store_u32(base + prev, 0);
+                bytes = pos;
+                return;
+            }
+            uint32_t prev_next = load_u32(base + prev);
+            store_u32(base + prev, prev_next + next);
+            pos += next;
+            continue;
+        }
+        prev = pos;
+        has_prev = true;
+        if (next == 0) break;
+        pos += next;
+    }
+}
+
+NTSTATUS finish_dir_query(NTSTATUS st, IoStatusBlock* iosb, PVOID buf, ULONG cls) {
+    if (!config::stealth() || st < 0 || !iosb || !buf) return st;
+    ULONG bytes = static_cast<ULONG>(iosb->Information);
+    if (bytes == 0) return st;
+    filter_dir_buffer(buf, bytes, cls);
+    iosb->Information = bytes;
+    if (bytes == 0) {
+        iosb->Status = STATUS_NO_MORE_FILES_VAL;
+        return STATUS_NO_MORE_FILES_VAL;
+    }
+    return st;
+}
+
+NTSTATUS WINAPI nt_query_dir(HANDLE file, HANDLE event, PVOID apc, PVOID ctx, IoStatusBlock* iosb, PVOID buf,
+                             ULONG len, ULONG cls, BOOLEAN single, PVOID name, BOOLEAN restart) {
+    auto fn = reinterpret_cast<NtQueryDirFn>(g_nt_querydir.load(std::memory_order_acquire));
+    if (!fn) return STATUS_INVALID_PARAMETER_VAL;
+    NTSTATUS st = fn(file, event, apc, ctx, iosb, buf, len, cls, single, name, restart);
+    return finish_dir_query(st, iosb, buf, cls);
+}
+
+NTSTATUS WINAPI nt_query_dir_ex(HANDLE file, HANDLE event, PVOID apc, PVOID ctx, IoStatusBlock* iosb, PVOID buf,
+                                ULONG len, ULONG cls, ULONG flags, PVOID name) {
+    auto fn = reinterpret_cast<NtQueryDirExFn>(g_nt_querydir_ex.load(std::memory_order_acquire));
+    if (!fn) return STATUS_INVALID_PARAMETER_VAL;
+    NTSTATUS st = fn(file, event, apc, ctx, iosb, buf, len, cls, flags, name);
+    return finish_dir_query(st, iosb, buf, cls);
+}
+
 BOOL WINAPI thr32_first(HANDLE snap_h, LPTHREADENTRY32 te) {
     auto first_fn = reinterpret_cast<Thr32Fn>(g_thr32f.load(std::memory_order_acquire));
     auto next_fn = reinterpret_cast<Thr32Fn>(g_thr32n.load(std::memory_order_acquire));
@@ -2105,6 +2248,10 @@ bool hook(const char* name, void* real, void** out) {
         {"CreateFileW", g_create_file_w, reinterpret_cast<void*>(&create_file_w)},
         {"CreateFileA", g_create_file_a, reinterpret_cast<void*>(&create_file_a)},
         {"CreateFile2", g_create_file2, reinterpret_cast<void*>(&create_file2)},
+        {"NtQueryDirectoryFile", g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
+        {"ZwQueryDirectoryFile", g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
+        {"NtQueryDirectoryFileEx", g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
+        {"ZwQueryDirectoryFileEx", g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
@@ -2274,6 +2421,10 @@ uintptr_t wrapper_for(const char* symbol) {
         {"CreateFileW", reinterpret_cast<void*>(&create_file_w)},
         {"CreateFileA", reinterpret_cast<void*>(&create_file_a)},
         {"CreateFile2", reinterpret_cast<void*>(&create_file2)},
+        {"NtQueryDirectoryFile", reinterpret_cast<void*>(&nt_query_dir)},
+        {"ZwQueryDirectoryFile", reinterpret_cast<void*>(&nt_query_dir)},
+        {"NtQueryDirectoryFileEx", reinterpret_cast<void*>(&nt_query_dir_ex)},
+        {"ZwQueryDirectoryFileEx", reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},
