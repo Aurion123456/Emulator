@@ -117,6 +117,19 @@ using NtReadVmFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
 using NtWriteVmFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
 using NtFreeVmFn = NTSTATUS(NTAPI*)(HANDLE, PVOID*, PSIZE_T, ULONG);
 using NtDupObjFn = NTSTATUS(NTAPI*)(HANDLE, HANDLE, HANDLE, PHANDLE, ACCESS_MASK, ULONG, ULONG);
+using FindFirstWFn = HANDLE(WINAPI*)(LPCWSTR, LPWIN32_FIND_DATAW);
+using FindFirstAFn = HANDLE(WINAPI*)(LPCSTR, LPWIN32_FIND_DATAA);
+using FindFirstExWFn = HANDLE(WINAPI*)(LPCWSTR, FINDEX_INFO_LEVELS, LPVOID, FINDEX_SEARCH_OPS, LPVOID, DWORD);
+using FindFirstExAFn = HANDLE(WINAPI*)(LPCSTR, FINDEX_INFO_LEVELS, LPVOID, FINDEX_SEARCH_OPS, LPVOID, DWORD);
+using FindNextWFn = BOOL(WINAPI*)(HANDLE, LPWIN32_FIND_DATAW);
+using FindNextAFn = BOOL(WINAPI*)(HANDLE, LPWIN32_FIND_DATAA);
+using FileAttrWFn = DWORD(WINAPI*)(LPCWSTR);
+using FileAttrAFn = DWORD(WINAPI*)(LPCSTR);
+using FileAttrExWFn = BOOL(WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+using FileAttrExAFn = BOOL(WINAPI*)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using CreateFile2Fn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, DWORD, PVOID);
 
 struct NtAnsiString {
     USHORT Length;
@@ -246,6 +259,19 @@ std::atomic<void*> g_nt_readvm{nullptr};
 std::atomic<void*> g_nt_writevm{nullptr};
 std::atomic<void*> g_nt_freevm{nullptr};
 std::atomic<void*> g_nt_dupobj{nullptr};
+std::atomic<void*> g_find_first_w{nullptr};
+std::atomic<void*> g_find_first_a{nullptr};
+std::atomic<void*> g_find_first_ex_w{nullptr};
+std::atomic<void*> g_find_first_ex_a{nullptr};
+std::atomic<void*> g_find_next_w{nullptr};
+std::atomic<void*> g_find_next_a{nullptr};
+std::atomic<void*> g_file_attr_w{nullptr};
+std::atomic<void*> g_file_attr_a{nullptr};
+std::atomic<void*> g_file_attr_ex_w{nullptr};
+std::atomic<void*> g_file_attr_ex_a{nullptr};
+std::atomic<void*> g_create_file_w{nullptr};
+std::atomic<void*> g_create_file_a{nullptr};
+std::atomic<void*> g_create_file2{nullptr};
 
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
@@ -1614,6 +1640,161 @@ NTSTATUS WINAPI nt_dup_obj(HANDLE src_proc, HANDLE src_handle, HANDLE dst_proc, 
     return fn ? fn(src_proc, src_handle, dst_proc, dst_handle, access, attrs, opts) : STATUS_ACCESS_DENIED_VAL;
 }
 
+bool hidden_file_w(const wchar_t* path) {
+    return config::stealth() && path && self_name_w(path);
+}
+
+bool hidden_file_a(const char* path) {
+    return config::stealth() && path && self_name_a(path);
+}
+
+BOOL next_find_w(HANDLE search, LPWIN32_FIND_DATAW data) {
+    auto fn = reinterpret_cast<FindNextWFn>(g_find_next_w.load(std::memory_order_acquire));
+    return fn ? fn(search, data) : FindNextFileW(search, data);
+}
+
+BOOL next_find_a(HANDLE search, LPWIN32_FIND_DATAA data) {
+    auto fn = reinterpret_cast<FindNextAFn>(g_find_next_a.load(std::memory_order_acquire));
+    return fn ? fn(search, data) : FindNextFileA(search, data);
+}
+
+HANDLE skip_hidden_find_w(HANDLE search, LPWIN32_FIND_DATAW data) {
+    if (!config::stealth() || search == INVALID_HANDLE_VALUE) return search;
+    while (data && hidden_file_w(data->cFileName)) {
+        if (!next_find_w(search, data)) {
+            DWORD err = GetLastError();
+            CloseHandle(search);
+            SetLastError(err == ERROR_NO_MORE_FILES ? ERROR_FILE_NOT_FOUND : err);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return search;
+}
+
+HANDLE skip_hidden_find_a(HANDLE search, LPWIN32_FIND_DATAA data) {
+    if (!config::stealth() || search == INVALID_HANDLE_VALUE) return search;
+    while (data && hidden_file_a(data->cFileName)) {
+        if (!next_find_a(search, data)) {
+            DWORD err = GetLastError();
+            CloseHandle(search);
+            SetLastError(err == ERROR_NO_MORE_FILES ? ERROR_FILE_NOT_FOUND : err);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return search;
+}
+
+HANDLE WINAPI find_first_w(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
+    auto fn = reinterpret_cast<FindFirstWFn>(g_find_first_w.load(std::memory_order_acquire));
+    HANDLE h = fn ? fn(pattern, data) : INVALID_HANDLE_VALUE;
+    return skip_hidden_find_w(h, data);
+}
+
+HANDLE WINAPI find_first_a(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
+    auto fn = reinterpret_cast<FindFirstAFn>(g_find_first_a.load(std::memory_order_acquire));
+    HANDLE h = fn ? fn(pattern, data) : INVALID_HANDLE_VALUE;
+    return skip_hidden_find_a(h, data);
+}
+
+HANDLE WINAPI find_first_ex_w(LPCWSTR name, FINDEX_INFO_LEVELS level, LPVOID data, FINDEX_SEARCH_OPS op,
+                              LPVOID filter, DWORD flags) {
+    auto fn = reinterpret_cast<FindFirstExWFn>(g_find_first_ex_w.load(std::memory_order_acquire));
+    HANDLE h = fn ? fn(name, level, data, op, filter, flags) : INVALID_HANDLE_VALUE;
+    return skip_hidden_find_w(h, static_cast<LPWIN32_FIND_DATAW>(data));
+}
+
+HANDLE WINAPI find_first_ex_a(LPCSTR name, FINDEX_INFO_LEVELS level, LPVOID data, FINDEX_SEARCH_OPS op,
+                              LPVOID filter, DWORD flags) {
+    auto fn = reinterpret_cast<FindFirstExAFn>(g_find_first_ex_a.load(std::memory_order_acquire));
+    HANDLE h = fn ? fn(name, level, data, op, filter, flags) : INVALID_HANDLE_VALUE;
+    return skip_hidden_find_a(h, static_cast<LPWIN32_FIND_DATAA>(data));
+}
+
+BOOL WINAPI find_next_w(HANDLE search, LPWIN32_FIND_DATAW data) {
+    auto fn = reinterpret_cast<FindNextWFn>(g_find_next_w.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(search, data) : FALSE;
+    if (!config::stealth()) return r;
+    while (r && data && hidden_file_w(data->cFileName)) {
+        r = next_find_w(search, data);
+    }
+    return r;
+}
+
+BOOL WINAPI find_next_a(HANDLE search, LPWIN32_FIND_DATAA data) {
+    auto fn = reinterpret_cast<FindNextAFn>(g_find_next_a.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(search, data) : FALSE;
+    if (!config::stealth()) return r;
+    while (r && data && hidden_file_a(data->cFileName)) {
+        r = next_find_a(search, data);
+    }
+    return r;
+}
+
+DWORD WINAPI file_attr_w(LPCWSTR path) {
+    if (hidden_file_w(path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    auto fn = reinterpret_cast<FileAttrWFn>(g_file_attr_w.load(std::memory_order_acquire));
+    return fn ? fn(path) : INVALID_FILE_ATTRIBUTES;
+}
+
+DWORD WINAPI file_attr_a(LPCSTR path) {
+    if (hidden_file_a(path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    auto fn = reinterpret_cast<FileAttrAFn>(g_file_attr_a.load(std::memory_order_acquire));
+    return fn ? fn(path) : INVALID_FILE_ATTRIBUTES;
+}
+
+BOOL WINAPI file_attr_ex_w(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
+    if (hidden_file_w(path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<FileAttrExWFn>(g_file_attr_ex_w.load(std::memory_order_acquire));
+    return fn ? fn(path, level, info) : FALSE;
+}
+
+BOOL WINAPI file_attr_ex_a(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
+    if (hidden_file_a(path)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    auto fn = reinterpret_cast<FileAttrExAFn>(g_file_attr_ex_a.load(std::memory_order_acquire));
+    return fn ? fn(path, level, info) : FALSE;
+}
+
+HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                            DWORD flags, HANDLE tmpl) {
+    if (hidden_file_w(name)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    auto fn = reinterpret_cast<CreateFileWFn>(g_create_file_w.load(std::memory_order_acquire));
+    return fn ? fn(name, access, share, sa, disp, flags, tmpl) : INVALID_HANDLE_VALUE;
+}
+
+HANDLE WINAPI create_file_a(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                            DWORD flags, HANDLE tmpl) {
+    if (hidden_file_a(name)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    auto fn = reinterpret_cast<CreateFileAFn>(g_create_file_a.load(std::memory_order_acquire));
+    return fn ? fn(name, access, share, sa, disp, flags, tmpl) : INVALID_HANDLE_VALUE;
+}
+
+HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD disp, PVOID params) {
+    if (hidden_file_w(name)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    auto fn = reinterpret_cast<CreateFile2Fn>(g_create_file2.load(std::memory_order_acquire));
+    return fn ? fn(name, access, share, disp, params) : INVALID_HANDLE_VALUE;
+}
+
 BOOL WINAPI thr32_first(HANDLE snap_h, LPTHREADENTRY32 te) {
     auto first_fn = reinterpret_cast<Thr32Fn>(g_thr32f.load(std::memory_order_acquire));
     auto next_fn = reinterpret_cast<Thr32Fn>(g_thr32n.load(std::memory_order_acquire));
@@ -1911,6 +2092,19 @@ bool hook(const char* name, void* real, void** out) {
         {"FindWindowExW", g_find_win_exw, reinterpret_cast<void*>(&find_win_exw)},
         {"FindWindowA", g_find_win_a, reinterpret_cast<void*>(&find_win_a)},
         {"FindWindowExA", g_find_win_exa, reinterpret_cast<void*>(&find_win_exa)},
+        {"FindFirstFileW", g_find_first_w, reinterpret_cast<void*>(&find_first_w)},
+        {"FindFirstFileA", g_find_first_a, reinterpret_cast<void*>(&find_first_a)},
+        {"FindFirstFileExW", g_find_first_ex_w, reinterpret_cast<void*>(&find_first_ex_w)},
+        {"FindFirstFileExA", g_find_first_ex_a, reinterpret_cast<void*>(&find_first_ex_a)},
+        {"FindNextFileW", g_find_next_w, reinterpret_cast<void*>(&find_next_w)},
+        {"FindNextFileA", g_find_next_a, reinterpret_cast<void*>(&find_next_a)},
+        {"GetFileAttributesW", g_file_attr_w, reinterpret_cast<void*>(&file_attr_w)},
+        {"GetFileAttributesA", g_file_attr_a, reinterpret_cast<void*>(&file_attr_a)},
+        {"GetFileAttributesExW", g_file_attr_ex_w, reinterpret_cast<void*>(&file_attr_ex_w)},
+        {"GetFileAttributesExA", g_file_attr_ex_a, reinterpret_cast<void*>(&file_attr_ex_a)},
+        {"CreateFileW", g_create_file_w, reinterpret_cast<void*>(&create_file_w)},
+        {"CreateFileA", g_create_file_a, reinterpret_cast<void*>(&create_file_a)},
+        {"CreateFile2", g_create_file2, reinterpret_cast<void*>(&create_file2)},
         {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
@@ -2067,6 +2261,19 @@ uintptr_t wrapper_for(const char* symbol) {
         {"FindWindowExW", reinterpret_cast<void*>(&find_win_exw)},
         {"FindWindowA", reinterpret_cast<void*>(&find_win_a)},
         {"FindWindowExA", reinterpret_cast<void*>(&find_win_exa)},
+        {"FindFirstFileW", reinterpret_cast<void*>(&find_first_w)},
+        {"FindFirstFileA", reinterpret_cast<void*>(&find_first_a)},
+        {"FindFirstFileExW", reinterpret_cast<void*>(&find_first_ex_w)},
+        {"FindFirstFileExA", reinterpret_cast<void*>(&find_first_ex_a)},
+        {"FindNextFileW", reinterpret_cast<void*>(&find_next_w)},
+        {"FindNextFileA", reinterpret_cast<void*>(&find_next_a)},
+        {"GetFileAttributesW", reinterpret_cast<void*>(&file_attr_w)},
+        {"GetFileAttributesA", reinterpret_cast<void*>(&file_attr_a)},
+        {"GetFileAttributesExW", reinterpret_cast<void*>(&file_attr_ex_w)},
+        {"GetFileAttributesExA", reinterpret_cast<void*>(&file_attr_ex_a)},
+        {"CreateFileW", reinterpret_cast<void*>(&create_file_w)},
+        {"CreateFileA", reinterpret_cast<void*>(&create_file_a)},
+        {"CreateFile2", reinterpret_cast<void*>(&create_file2)},
         {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
         {"GetTickCount64", reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},

@@ -291,6 +291,13 @@ void test_probes() {
     CHECK(probes::wrapper_for("Process32NextW") != 0);
     CHECK(probes::wrapper_for("FindWindowW") != 0);
     CHECK(probes::wrapper_for("FindWindowExW") != 0);
+    CHECK(probes::wrapper_for("FindFirstFileW") != 0);
+    CHECK(probes::wrapper_for("FindFirstFileExW") != 0);
+    CHECK(probes::wrapper_for("FindNextFileW") != 0);
+    CHECK(probes::wrapper_for("GetFileAttributesW") != 0);
+    CHECK(probes::wrapper_for("GetFileAttributesExW") != 0);
+    CHECK(probes::wrapper_for("CreateFileW") != 0);
+    CHECK(probes::wrapper_for("CreateFile2") != 0);
     CHECK(probes::wrapper_for("QueryUnbiasedInterruptTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimePreciseAsFileTime") != 0);
     CHECK(probes::wrapper_for("GetSystemTimeAsFileTime") != 0);
