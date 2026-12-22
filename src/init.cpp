@@ -601,6 +601,7 @@ bool prep() {
         return false;
     }
 
+    detlog::trace(probes::install_nt_inline() ? "nt inline ok" : "nt inline skip");
     detlog::trace(probes::nt_selftest(base) ? "nt ok" : "nt fail");
     detlog::trace(hwid::selftest(base) ? "hwid ioctl ok" : "hwid ioctl fail");
 

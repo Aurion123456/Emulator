@@ -2343,6 +2343,110 @@ uint64_t smooth_timing_step(uint64_t prev_real, uint64_t cur_real, uint64_t prev
     return prev_virt + delta;
 }
 
+bool install_nt_inline() {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return false;
+    struct Target {
+        const char* name;
+        std::atomic<void*>& slot;
+        void* wrap;
+    };
+    Target targets[] = {
+        {"NtQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
+        {"NtQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
+        {"NtProtectVirtualMemory", g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
+        {"NtContinue", g_ntcont, reinterpret_cast<void*>(&nt_continue)},
+        {"NtSetInformationFile", g_ntsif, reinterpret_cast<void*>(&nt_sif)},
+        {"NtQueryInformationProcess", g_ntqip, reinterpret_cast<void*>(&nt_qip)},
+        {"NtQueryInformationThread", g_ntqit, reinterpret_cast<void*>(&nt_qit)},
+        {"NtQueryObject", g_ntqo, reinterpret_cast<void*>(&nt_qo)},
+        {"NtGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
+        {"NtSetInformationThread", g_ntsit, reinterpret_cast<void*>(&nt_sit)},
+        {"NtOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
+        {"NtOpenThread", g_nt_openthread, reinterpret_cast<void*>(&nt_open_thread)},
+        {"NtOpenProcess", g_nt_openprocess, reinterpret_cast<void*>(&nt_open_process)},
+        {"NtSuspendThread", g_nt_suspend, reinterpret_cast<void*>(&nt_suspend)},
+        {"NtResumeThread", g_nt_resume, reinterpret_cast<void*>(&nt_resume)},
+        {"NtSetContextThread", g_nt_setctx, reinterpret_cast<void*>(&nt_set_ctx)},
+        {"NtReadVirtualMemory", g_nt_readvm, reinterpret_cast<void*>(&nt_read_vm)},
+        {"NtWriteVirtualMemory", g_nt_writevm, reinterpret_cast<void*>(&nt_write_vm)},
+        {"NtFreeVirtualMemory", g_nt_freevm, reinterpret_cast<void*>(&nt_free_vm)},
+        {"NtDuplicateObject", g_nt_dupobj, reinterpret_cast<void*>(&nt_dup_obj)},
+        {"NtQueryDirectoryFile", g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
+        {"NtQueryDirectoryFileEx", g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
+        {"NtGetNextThread", g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+    };
+    struct Installed {
+        uint8_t* addr;
+        uint8_t* tramp;
+    };
+    Installed installed[32]{};
+    size_t count = 0;
+    static const uint8_t kStubHead[16] = {0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0,
+                                          0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01};
+    for (auto& t : targets) {
+        FARPROC p = GetProcAddress(nt, t.name);
+        if (!p) continue;
+        auto* addr = reinterpret_cast<uint8_t*>(p);
+        uint8_t* tramp = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            if (installed[i].addr == addr) {
+                tramp = installed[i].tramp;
+                break;
+            }
+        }
+        if (!tramp) {
+            if (count >= 32) continue;
+            bool match = true;
+            for (size_t i = 0; i < 16; ++i) {
+                if (i >= 4 && i <= 7) continue;
+                if (addr[i] != kStubHead[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            auto* tr = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            if (!tr) continue;
+            std::memcpy(tr, addr, 16);
+            // RIP-relative indirect jump: must not clobber RAX, the stub has
+            // already loaded the syscall number into EAX.
+            uint64_t back = reinterpret_cast<uint64_t>(addr + 16);
+            tr[16] = 0xFF;
+            tr[17] = 0x25;
+            tr[18] = 0x00;
+            tr[19] = 0x00;
+            tr[20] = 0x00;
+            tr[21] = 0x00;
+            std::memcpy(tr + 22, &back, 8);
+            DWORD old = 0;
+            if (!VirtualProtect(addr, 16, PAGE_EXECUTE_READWRITE, &old)) {
+                VirtualFree(tr, 0, MEM_RELEASE);
+                continue;
+            }
+            uint8_t jmp[16];
+            std::memset(jmp, 0x90, sizeof(jmp));
+            jmp[0] = 0xFF;
+            jmp[1] = 0x25;
+            jmp[2] = 0x00;
+            jmp[3] = 0x00;
+            jmp[4] = 0x00;
+            jmp[5] = 0x00;
+            uint64_t w = reinterpret_cast<uint64_t>(t.wrap);
+            std::memcpy(jmp + 6, &w, 8);
+            std::memcpy(addr, jmp, sizeof(jmp));
+            FlushInstructionCache(GetCurrentProcess(), addr, 16);
+            DWORD dummy = 0;
+            VirtualProtect(addr, 16, old, &dummy);
+            tramp = tr;
+            installed[count++] = {addr, tramp};
+        }
+        t.slot.store(tramp, std::memory_order_release);
+    }
+    return count != 0;
+}
+
 bool nt_install_check(void* gpa_ptr) {
     if (!config::stealth()) return true;
     if (!gpa_ptr) return false;

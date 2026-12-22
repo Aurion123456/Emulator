@@ -11,6 +11,7 @@ void prepare_dr_watch();
 void start_dr_arming();
 bool nt_selftest(uint8_t* base);
 bool nt_install_check(void* gpa_ptr);
+bool install_nt_inline();
 void filter_modules(void* info, uint32_t len, uintptr_t hidden);
 uintptr_t wrapper_for(const char* symbol);
 bool is_self_module_name_a(const char* name);
