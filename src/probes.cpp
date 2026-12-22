@@ -54,6 +54,24 @@ using FindWinWFn = HWND(WINAPI*)(LPCWSTR, LPCWSTR);
 using FindWinExWFn = HWND(WINAPI*)(HWND, HWND, LPCWSTR, LPCWSTR);
 using FindWinAFn = HWND(WINAPI*)(LPCSTR, LPCSTR);
 using FindWinExAFn = HWND(WINAPI*)(HWND, HWND, LPCSTR, LPCSTR);
+using GetWinTextWFn = int(WINAPI*)(HWND, LPWSTR, int);
+using GetWinTextAFn = int(WINAPI*)(HWND, LPSTR, int);
+using GetWinTextLenWFn = int(WINAPI*)(HWND);
+using GetWinTextLenAFn = int(WINAPI*)(HWND);
+using InternalGetWinTextFn = int(WINAPI*)(HWND, LPWSTR, int);
+using GetClsNameWFn = int(WINAPI*)(HWND, LPWSTR, int);
+using GetClsNameAFn = int(WINAPI*)(HWND, LPSTR, int);
+using RealGetClsWFn = UINT(WINAPI*)(HWND, LPWSTR, UINT);
+using RealGetClsAFn = UINT(WINAPI*)(HWND, LPSTR, UINT);
+using EnumWinProc = BOOL(CALLBACK*)(HWND, LPARAM);
+using EnumWinsFn = BOOL(WINAPI*)(EnumWinProc, LPARAM);
+using EnumChildFn = BOOL(WINAPI*)(HWND, EnumWinProc, LPARAM);
+using EnumThreadWinsFn = BOOL(WINAPI*)(DWORD, EnumWinProc, LPARAM);
+using EnumDeskWinsFn = BOOL(WINAPI*)(HDESK, EnumWinProc, LPARAM);
+using GetWindowFn = HWND(WINAPI*)(HWND, UINT);
+using GetTopWinFn = HWND(WINAPI*)(HWND);
+using GetForegroundFn = HWND(WINAPI*)();
+using GetShellWinFn = HWND(WINAPI*)();
 using CapBtFn = USHORT(WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
 using Tick64Fn = ULONGLONG(WINAPI*)();
 using QpcFn = BOOL(WINAPI*)(LARGE_INTEGER*);
@@ -208,6 +226,23 @@ std::atomic<void*> g_find_win_w{nullptr};
 std::atomic<void*> g_find_win_exw{nullptr};
 std::atomic<void*> g_find_win_a{nullptr};
 std::atomic<void*> g_find_win_exa{nullptr};
+std::atomic<void*> g_get_wintxt_w{nullptr};
+std::atomic<void*> g_get_wintxt_a{nullptr};
+std::atomic<void*> g_get_wintxtlen_w{nullptr};
+std::atomic<void*> g_get_wintxtlen_a{nullptr};
+std::atomic<void*> g_internal_get_wintxt{nullptr};
+std::atomic<void*> g_get_clsname_w{nullptr};
+std::atomic<void*> g_get_clsname_a{nullptr};
+std::atomic<void*> g_real_get_cls_w{nullptr};
+std::atomic<void*> g_real_get_cls_a{nullptr};
+std::atomic<void*> g_enum_wins{nullptr};
+std::atomic<void*> g_enum_child{nullptr};
+std::atomic<void*> g_enum_thread_wins{nullptr};
+std::atomic<void*> g_enum_desk_wins{nullptr};
+std::atomic<void*> g_get_window{nullptr};
+std::atomic<void*> g_get_top_win{nullptr};
+std::atomic<void*> g_get_foreground{nullptr};
+std::atomic<void*> g_get_shell_win{nullptr};
 std::atomic<void*> g_capbt{nullptr};
 std::atomic<void*> g_tick{nullptr};
 std::atomic<void*> g_qpc{nullptr};
@@ -976,6 +1011,164 @@ HWND WINAPI find_win_exa(HWND parent, HWND child, LPCSTR cls, LPCSTR title) {
             r = fn(parent, r, cls, title);
         }
     }
+    return r;
+}
+
+bool hide_window(HWND hwnd) {
+    return config::multi_instance() && is_other_roblox_window(hwnd);
+}
+
+int WINAPI get_wintxt_w(HWND hwnd, LPWSTR buf, int cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = L'\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<GetWinTextWFn>(g_get_wintxt_w.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+int WINAPI get_wintxt_a(HWND hwnd, LPSTR buf, int cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = '\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<GetWinTextAFn>(g_get_wintxt_a.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+int WINAPI get_wintxtlen_w(HWND hwnd) {
+    if (hide_window(hwnd)) return 0;
+    auto fn = reinterpret_cast<GetWinTextLenWFn>(g_get_wintxtlen_w.load(std::memory_order_acquire));
+    return fn ? fn(hwnd) : 0;
+}
+
+int WINAPI get_wintxtlen_a(HWND hwnd) {
+    if (hide_window(hwnd)) return 0;
+    auto fn = reinterpret_cast<GetWinTextLenAFn>(g_get_wintxtlen_a.load(std::memory_order_acquire));
+    return fn ? fn(hwnd) : 0;
+}
+
+int WINAPI internal_get_wintxt(HWND hwnd, LPWSTR buf, int cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = L'\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<InternalGetWinTextFn>(g_internal_get_wintxt.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+int WINAPI get_clsname_w(HWND hwnd, LPWSTR buf, int cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = L'\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<GetClsNameWFn>(g_get_clsname_w.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+int WINAPI get_clsname_a(HWND hwnd, LPSTR buf, int cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = '\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<GetClsNameAFn>(g_get_clsname_a.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+UINT WINAPI real_get_cls_w(HWND hwnd, LPWSTR buf, UINT cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = L'\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<RealGetClsWFn>(g_real_get_cls_w.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+UINT WINAPI real_get_cls_a(HWND hwnd, LPSTR buf, UINT cap) {
+    if (hide_window(hwnd)) {
+        if (buf && cap > 0) buf[0] = '\0';
+        return 0;
+    }
+    auto fn = reinterpret_cast<RealGetClsAFn>(g_real_get_cls_a.load(std::memory_order_acquire));
+    return fn ? fn(hwnd, buf, cap) : 0;
+}
+
+struct EnumFilterCtx {
+    EnumWinProc proc;
+    LPARAM lparam;
+};
+
+BOOL CALLBACK enum_filter_proc(HWND hwnd, LPARAM lparam) {
+    auto* ctx = reinterpret_cast<EnumFilterCtx*>(lparam);
+    if (!ctx || !ctx->proc) return TRUE;
+    if (hide_window(hwnd)) return TRUE;
+    return ctx->proc(hwnd, ctx->lparam);
+}
+
+BOOL WINAPI enum_windows(EnumWinProc proc, LPARAM lparam) {
+    auto fn = reinterpret_cast<EnumWinsFn>(g_enum_wins.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    EnumFilterCtx ctx{proc, lparam};
+    return fn(enum_filter_proc, reinterpret_cast<LPARAM>(&ctx));
+}
+
+BOOL WINAPI enum_child_windows(HWND parent, EnumWinProc proc, LPARAM lparam) {
+    auto fn = reinterpret_cast<EnumChildFn>(g_enum_child.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    EnumFilterCtx ctx{proc, lparam};
+    return fn(parent, enum_filter_proc, reinterpret_cast<LPARAM>(&ctx));
+}
+
+BOOL WINAPI enum_thread_windows(DWORD tid, EnumWinProc proc, LPARAM lparam) {
+    auto fn = reinterpret_cast<EnumThreadWinsFn>(g_enum_thread_wins.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    EnumFilterCtx ctx{proc, lparam};
+    return fn(tid, enum_filter_proc, reinterpret_cast<LPARAM>(&ctx));
+}
+
+BOOL WINAPI enum_desktop_windows(HDESK desk, EnumWinProc proc, LPARAM lparam) {
+    auto fn = reinterpret_cast<EnumDeskWinsFn>(g_enum_desk_wins.load(std::memory_order_acquire));
+    if (!fn) return FALSE;
+    EnumFilterCtx ctx{proc, lparam};
+    return fn(desk, enum_filter_proc, reinterpret_cast<LPARAM>(&ctx));
+}
+
+HWND WINAPI get_window(HWND hwnd, UINT cmd) {
+    auto fn = reinterpret_cast<GetWindowFn>(g_get_window.load(std::memory_order_acquire));
+    if (!fn) return nullptr;
+    HWND r = fn(hwnd, cmd);
+    if (config::multi_instance() && (cmd == GW_HWNDNEXT || cmd == GW_HWNDPREV)) {
+        while (r && is_other_roblox_window(r)) {
+            r = fn(r, cmd);
+        }
+    }
+    return r;
+}
+
+HWND WINAPI get_top_window(HWND hwnd) {
+    auto fn = reinterpret_cast<GetTopWinFn>(g_get_top_win.load(std::memory_order_acquire));
+    if (!fn) return nullptr;
+    auto next_fn = reinterpret_cast<GetWindowFn>(g_get_window.load(std::memory_order_acquire));
+    HWND r = fn(hwnd);
+    if (config::multi_instance() && next_fn) {
+        while (r && is_other_roblox_window(r)) {
+            r = next_fn(r, GW_HWNDNEXT);
+        }
+    }
+    return r;
+}
+
+HWND WINAPI get_foreground_window() {
+    auto fn = reinterpret_cast<GetForegroundFn>(g_get_foreground.load(std::memory_order_acquire));
+    HWND r = fn ? fn() : nullptr;
+    if (config::multi_instance() && is_other_roblox_window(r)) return nullptr;
+    return r;
+}
+
+HWND WINAPI get_shell_window() {
+    auto fn = reinterpret_cast<GetShellWinFn>(g_get_shell_win.load(std::memory_order_acquire));
+    HWND r = fn ? fn() : nullptr;
+    if (config::multi_instance() && is_other_roblox_window(r)) return nullptr;
     return r;
 }
 
@@ -2235,6 +2428,23 @@ bool hook(const char* name, void* real, void** out) {
         {"FindWindowExW", g_find_win_exw, reinterpret_cast<void*>(&find_win_exw)},
         {"FindWindowA", g_find_win_a, reinterpret_cast<void*>(&find_win_a)},
         {"FindWindowExA", g_find_win_exa, reinterpret_cast<void*>(&find_win_exa)},
+        {"GetWindowTextW", g_get_wintxt_w, reinterpret_cast<void*>(&get_wintxt_w)},
+        {"GetWindowTextA", g_get_wintxt_a, reinterpret_cast<void*>(&get_wintxt_a)},
+        {"GetWindowTextLengthW", g_get_wintxtlen_w, reinterpret_cast<void*>(&get_wintxtlen_w)},
+        {"GetWindowTextLengthA", g_get_wintxtlen_a, reinterpret_cast<void*>(&get_wintxtlen_a)},
+        {"InternalGetWindowText", g_internal_get_wintxt, reinterpret_cast<void*>(&internal_get_wintxt)},
+        {"GetClassNameW", g_get_clsname_w, reinterpret_cast<void*>(&get_clsname_w)},
+        {"GetClassNameA", g_get_clsname_a, reinterpret_cast<void*>(&get_clsname_a)},
+        {"RealGetWindowClassW", g_real_get_cls_w, reinterpret_cast<void*>(&real_get_cls_w)},
+        {"RealGetWindowClassA", g_real_get_cls_a, reinterpret_cast<void*>(&real_get_cls_a)},
+        {"EnumWindows", g_enum_wins, reinterpret_cast<void*>(&enum_windows)},
+        {"EnumChildWindows", g_enum_child, reinterpret_cast<void*>(&enum_child_windows)},
+        {"EnumThreadWindows", g_enum_thread_wins, reinterpret_cast<void*>(&enum_thread_windows)},
+        {"EnumDesktopWindows", g_enum_desk_wins, reinterpret_cast<void*>(&enum_desktop_windows)},
+        {"GetWindow", g_get_window, reinterpret_cast<void*>(&get_window)},
+        {"GetTopWindow", g_get_top_win, reinterpret_cast<void*>(&get_top_window)},
+        {"GetForegroundWindow", g_get_foreground, reinterpret_cast<void*>(&get_foreground_window)},
+        {"GetShellWindow", g_get_shell_win, reinterpret_cast<void*>(&get_shell_window)},
         {"FindFirstFileW", g_find_first_w, reinterpret_cast<void*>(&find_first_w)},
         {"FindFirstFileA", g_find_first_a, reinterpret_cast<void*>(&find_first_a)},
         {"FindFirstFileExW", g_find_first_ex_w, reinterpret_cast<void*>(&find_first_ex_w)},
@@ -2408,6 +2618,23 @@ uintptr_t wrapper_for(const char* symbol) {
         {"FindWindowExW", reinterpret_cast<void*>(&find_win_exw)},
         {"FindWindowA", reinterpret_cast<void*>(&find_win_a)},
         {"FindWindowExA", reinterpret_cast<void*>(&find_win_exa)},
+        {"GetWindowTextW", reinterpret_cast<void*>(&get_wintxt_w)},
+        {"GetWindowTextA", reinterpret_cast<void*>(&get_wintxt_a)},
+        {"GetWindowTextLengthW", reinterpret_cast<void*>(&get_wintxtlen_w)},
+        {"GetWindowTextLengthA", reinterpret_cast<void*>(&get_wintxtlen_a)},
+        {"InternalGetWindowText", reinterpret_cast<void*>(&internal_get_wintxt)},
+        {"GetClassNameW", reinterpret_cast<void*>(&get_clsname_w)},
+        {"GetClassNameA", reinterpret_cast<void*>(&get_clsname_a)},
+        {"RealGetWindowClassW", reinterpret_cast<void*>(&real_get_cls_w)},
+        {"RealGetWindowClassA", reinterpret_cast<void*>(&real_get_cls_a)},
+        {"EnumWindows", reinterpret_cast<void*>(&enum_windows)},
+        {"EnumChildWindows", reinterpret_cast<void*>(&enum_child_windows)},
+        {"EnumThreadWindows", reinterpret_cast<void*>(&enum_thread_windows)},
+        {"EnumDesktopWindows", reinterpret_cast<void*>(&enum_desktop_windows)},
+        {"GetWindow", reinterpret_cast<void*>(&get_window)},
+        {"GetTopWindow", reinterpret_cast<void*>(&get_top_window)},
+        {"GetForegroundWindow", reinterpret_cast<void*>(&get_foreground_window)},
+        {"GetShellWindow", reinterpret_cast<void*>(&get_shell_window)},
         {"FindFirstFileW", reinterpret_cast<void*>(&find_first_w)},
         {"FindFirstFileA", reinterpret_cast<void*>(&find_first_a)},
         {"FindFirstFileExW", reinterpret_cast<void*>(&find_first_ex_w)},

@@ -49,6 +49,13 @@ using RegQueryInfoKeyAFn = LSTATUS(WINAPI*)(HKEY, LPSTR, LPDWORD, LPDWORD, LPDWO
 using RegQueryInfoKeyWFn = LSTATUS(WINAPI*)(HKEY, LPWSTR, LPDWORD, LPDWORD, LPDWORD, LPDWORD, LPDWORD, LPDWORD,
                                            LPDWORD, LPDWORD, LPDWORD, PFILETIME);
 using RegCloseKeyFn = LSTATUS(WINAPI*)(HKEY);
+using EnumDispDevWFn = BOOL(WINAPI*)(LPCWSTR, DWORD, PDISPLAY_DEVICEW, DWORD);
+using EnumDispDevAFn = BOOL(WINAPI*)(LPCSTR, DWORD, PDISPLAY_DEVICEA, DWORD);
+using EnumAdaptersFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, void**);
+using AdapterDescFn = HRESULT(STDMETHODCALLTYPE*)(void*, void*);
+using CreateDxgiFn = HRESULT(WINAPI*)(const void*, void**);
+using CreateDxgi1Fn = HRESULT(WINAPI*)(const void*, void**);
+using CreateDxgi2Fn = HRESULT(WINAPI*)(UINT, const void*, void**);
 
 std::atomic<void*> g_reg_qexa{nullptr};
 std::atomic<void*> g_reg_qexw{nullptr};
@@ -78,6 +85,38 @@ std::atomic<void*> g_reg_enumkey_w{nullptr};
 std::atomic<void*> g_reg_qinfo_a{nullptr};
 std::atomic<void*> g_reg_qinfo_w{nullptr};
 std::atomic<void*> g_reg_close{nullptr};
+std::atomic<void*> g_enum_disp_dev_w{nullptr};
+std::atomic<void*> g_enum_disp_dev_a{nullptr};
+std::atomic<void*> g_create_dxgi{nullptr};
+std::atomic<void*> g_create_dxgi1{nullptr};
+std::atomic<void*> g_create_dxgi2{nullptr};
+std::atomic<void*> g_factory_orig_vt{nullptr};
+
+constexpr size_t GPU_OBJ_SLOTS = 64;
+std::atomic<void*> g_gpu_obj[GPU_OBJ_SLOTS]{};
+std::atomic<void*> g_gpu_orig_vt[GPU_OBJ_SLOTS]{};
+std::atomic<uint32_t> g_gpu_idx[GPU_OBJ_SLOTS]{};
+std::atomic<uint32_t> g_gpu_cursor{0};
+
+struct GpuProfile {
+    const char* name;
+    uint16_t vendor;
+    uint16_t device;
+    uint32_t subsys;
+    uint8_t rev;
+    uint32_t vram_mb;
+};
+
+constexpr GpuProfile kGpus[] = {
+    {"NVIDIA GeForce RTX 4070", 0x10DE, 0x2786, 0x14631028u, 0xA1, 12288},
+    {"NVIDIA GeForce RTX 3060", 0x10DE, 0x2504, 0x86871028u, 0xA1, 12288},
+    {"AMD Radeon RX 7800 XT", 0x1002, 0x747E, 0xE41A1002u, 0xC8, 16384},
+    {"Intel(R) UHD Graphics 770", 0x8086, 0x4680, 0x000C1028u, 0x0C, 512},
+};
+constexpr size_t kGpuCount = sizeof(kGpus) / sizeof(kGpus[0]);
+
+constexpr uint32_t SALT_GPU = 0x47505531u;
+constexpr uint32_t SALT_MON = 0x4D4F4E31u;
 
 constexpr uint32_t SALT_GUID = 0x4D475549u;
 constexpr uint32_t SALT_PROFILE = 0x50524F46u;
@@ -808,6 +847,328 @@ ULONG WINAPI hook_cm_dev_id_w(DWORD dev, PWSTR buf, ULONG len, ULONG flags) {
     return st;
 }
 
+// --- GPU / monitor enumeration ---------------------------------------------
+
+constexpr uint64_t SRC_GPU = 8;
+
+size_t w_cat(wchar_t* dst, size_t pos, size_t cap, const wchar_t* src) {
+    if (!dst || !src) return pos;
+    while (*src && pos + 1 < cap)
+        dst[pos++] = *src++;
+    dst[pos] = L'\0';
+    return pos;
+}
+
+size_t w_cat_ascii(wchar_t* dst, size_t pos, size_t cap, const char* src) {
+    if (!dst || !src) return pos;
+    while (*src && pos + 1 < cap)
+        dst[pos++] = static_cast<wchar_t>(static_cast<unsigned char>(*src++));
+    dst[pos] = L'\0';
+    return pos;
+}
+
+size_t w_cat_hex(wchar_t* dst, size_t pos, size_t cap, uint64_t v, int digits) {
+    static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+    if (!dst) return pos;
+    for (int i = digits - 1; i >= 0 && pos + 1 < cap; --i) {
+        dst[pos++] = kHex[(v >> (i * 4)) & 15u];
+    }
+    dst[pos] = L'\0';
+    return pos;
+}
+
+void zero_w(wchar_t* p, size_t count) {
+    if (p) std::memset(p, 0, count * sizeof(wchar_t));
+}
+
+void zero_a(char* p, size_t count) {
+    if (p) std::memset(p, 0, count);
+}
+
+uint32_t gpu_choice(uint32_t idx) {
+    uint32_t pick = (state::seed() ^ SALT_GPU) % kGpuCount;
+    return static_cast<uint32_t>((pick + idx) % kGpuCount);
+}
+
+void build_adapter_strings_w(uint32_t idx, wchar_t* dev_str, size_t str_cap, wchar_t* dev_id, size_t id_cap,
+                             wchar_t* dev_key, size_t key_cap) {
+    const GpuProfile& g = kGpus[gpu_choice(idx)];
+    if (dev_str && str_cap) {
+        zero_w(dev_str, str_cap);
+        w_cat_ascii(dev_str, 0, str_cap, g.name);
+    }
+    if (dev_id && id_cap) {
+        zero_w(dev_id, id_cap);
+        size_t p = w_cat_ascii(dev_id, 0, id_cap, "PCI\\VEN_");
+        p = w_cat_hex(dev_id, p, id_cap, g.vendor, 4);
+        p = w_cat_ascii(dev_id, p, id_cap, "&DEV_");
+        p = w_cat_hex(dev_id, p, id_cap, g.device, 4);
+        p = w_cat_ascii(dev_id, p, id_cap, "&SUBSYS_");
+        p = w_cat_hex(dev_id, p, id_cap, g.subsys, 8);
+        p = w_cat_ascii(dev_id, p, id_cap, "&REV_");
+        w_cat_hex(dev_id, p, id_cap, g.rev, 2);
+    }
+    if (dev_key && key_cap) {
+        zero_w(dev_key, key_cap);
+        uint32_t s = state::seed() ^ SALT_GPU ^ (idx * 0x9E3779B9u);
+        uint32_t a = s;
+        util::xors(a);
+        uint32_t b = s ^ a;
+        util::xors(b);
+        uint32_t c = b + 0x51ED27u;
+        uint32_t d = c ^ (s << 3);
+        size_t p = w_cat_ascii(dev_key, 0, key_cap,
+                               "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{");
+        p = w_cat_hex(dev_key, p, key_cap, a, 8);
+        p = w_cat_ascii(dev_key, p, key_cap, "-");
+        p = w_cat_hex(dev_key, p, key_cap, b >> 16, 4);
+        p = w_cat_ascii(dev_key, p, key_cap, "-");
+        p = w_cat_hex(dev_key, p, key_cap, c & 0xFFFFu, 4);
+        p = w_cat_ascii(dev_key, p, key_cap, "-");
+        p = w_cat_hex(dev_key, p, key_cap, d >> 16, 4);
+        p = w_cat_ascii(dev_key, p, key_cap, "-");
+        p = w_cat_hex(dev_key, p, key_cap, static_cast<uint64_t>(d) << 16 | (b & 0xFFFFu), 12);
+        p = w_cat_ascii(dev_key, p, key_cap, "}\\");
+        w_cat_ascii(dev_key, p, key_cap, "0000");
+    }
+}
+
+void build_monitor_strings_w(uint32_t idx, wchar_t* dev_str, size_t str_cap, wchar_t* dev_id, size_t id_cap,
+                             wchar_t* dev_key, size_t key_cap) {
+    static constexpr const char* kMfg[] = {"DEL", "GSM", "BNQ", "AOC", "AUS", "SAM"};
+    uint32_t s = state::seed() ^ SALT_MON ^ (idx * 0x9E3779B9u);
+    util::xors(s);
+    const char* mfg = kMfg[s % 6];
+    uint32_t code = (s >> 8) & 0xFFFFu;
+    char serial[11]{};
+    fill_alnum(reinterpret_cast<uint8_t*>(serial), 10, state::seed(), SALT_MON ^ idx ^ 0x51u);
+    serial[10] = 0;
+    char model[16]{};
+    size_t mp = 0;
+    for (const char* q = mfg; *q; ++q) model[mp++] = *q;
+    static constexpr char kHexA[] = "0123456789ABCDEF";
+    model[mp++] = kHexA[(code >> 12) & 15u];
+    model[mp++] = kHexA[(code >> 8) & 15u];
+    model[mp++] = kHexA[(code >> 4) & 15u];
+    model[mp++] = kHexA[code & 15u];
+    model[mp] = 0;
+    if (dev_str && str_cap) {
+        zero_w(dev_str, str_cap);
+        w_cat_ascii(dev_str, 0, str_cap, "Generic PnP Monitor");
+    }
+    if (dev_id && id_cap) {
+        zero_w(dev_id, id_cap);
+        size_t p = w_cat_ascii(dev_id, 0, id_cap, "MONITOR\\");
+        p = w_cat_ascii(dev_id, p, id_cap, model);
+        p = w_cat_ascii(dev_id, p, id_cap, "\\");
+        w_cat_ascii(dev_id, p, id_cap, serial);
+    }
+    if (dev_key && key_cap) {
+        zero_w(dev_key, key_cap);
+        size_t p = w_cat_ascii(dev_key, 0, key_cap, "\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\");
+        p = w_cat_ascii(dev_key, p, key_cap, model);
+        p = w_cat_ascii(dev_key, p, key_cap, "\\");
+        w_cat_ascii(dev_key, p, key_cap, serial);
+    }
+}
+
+void wide_to_ansi_field(const wchar_t* src, size_t src_count, char* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    zero_a(dst, dst_cap);
+    if (!src || src_count == 0) return;
+    WideCharToMultiByte(CP_ACP, 0, src, -1, dst, static_cast<int>(std::min<size_t>(src_count, dst_cap)), nullptr,
+                        nullptr);
+    dst[dst_cap - 1] = 0;
+}
+
+BOOL WINAPI hook_enum_disp_dev_w(LPCWSTR device, DWORD num, PDISPLAY_DEVICEW info, DWORD flags) {
+    auto fn = reinterpret_cast<EnumDispDevWFn>(g_enum_disp_dev_w.load(std::memory_order_acquire));
+    BOOL ok = fn ? fn(device, num, info, flags) : FALSE;
+    if (config::rand_hwid() && ok && info) {
+        bool monitor = device && device[0] != L'\0';
+        if (monitor) {
+            build_monitor_strings_w(num, info->DeviceString, 128, info->DeviceID, 128, info->DeviceKey, 128);
+        } else {
+            build_adapter_strings_w(num, info->DeviceString, 128, info->DeviceID, 128, info->DeviceKey, 128);
+        }
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_GPU, num, device ? hash_wide(device) : 0, 0);
+    return ok;
+}
+
+BOOL WINAPI hook_enum_disp_dev_a(LPCSTR device, DWORD num, PDISPLAY_DEVICEA info, DWORD flags) {
+    auto fn = reinterpret_cast<EnumDispDevAFn>(g_enum_disp_dev_a.load(std::memory_order_acquire));
+    BOOL ok = fn ? fn(device, num, info, flags) : FALSE;
+    if (config::rand_hwid() && ok && info) {
+        bool monitor = device && device[0] != '\0';
+        wchar_t ds[128]{};
+        wchar_t di[128]{};
+        wchar_t dk[128]{};
+        if (monitor) {
+            build_monitor_strings_w(num, ds, 128, di, 128, dk, 128);
+        } else {
+            build_adapter_strings_w(num, ds, 128, di, 128, dk, 128);
+        }
+        wide_to_ansi_field(ds, 128, info->DeviceString, 128);
+        wide_to_ansi_field(di, 128, info->DeviceID, 128);
+        wide_to_ansi_field(dk, 128, info->DeviceKey, 128);
+    }
+    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HwidRead, detlog::DetVerdict::Observed,
+                EMU_RETURN_ADDRESS(), SRC_GPU, num, 0, 0);
+    return ok;
+}
+
+struct DxgiAdapterDescLite {
+    wchar_t Description[128];
+    UINT VendorId;
+    UINT DeviceId;
+    UINT SubSysId;
+    UINT Revision;
+    SIZE_T DedicatedVideoMemory;
+    SIZE_T DedicatedSystemMemory;
+    SIZE_T SharedSystemMemory;
+    LUID AdapterLuid;
+};
+
+struct DxgiAdapterDesc1Lite {
+    DxgiAdapterDescLite desc;
+    UINT Flags;
+};
+
+void fill_dxgi_desc(DxgiAdapterDescLite* d, uint32_t idx) {
+    if (!d) return;
+    const GpuProfile& g = kGpus[gpu_choice(idx)];
+    zero_w(d->Description, 128);
+    w_cat_ascii(d->Description, 0, 128, g.name);
+    d->VendorId = g.vendor;
+    d->DeviceId = g.device;
+    d->SubSysId = g.subsys;
+    d->Revision = g.rev;
+    d->DedicatedVideoMemory = static_cast<SIZE_T>(g.vram_mb) * 1024u * 1024u;
+    d->DedicatedSystemMemory = 0;
+    d->SharedSystemMemory = static_cast<SIZE_T>(8192u) * 1024u * 1024u;
+    uint32_t luid = state::seed() ^ SALT_GPU ^ (idx * 0x9E3779B9u);
+    util::xors(luid);
+    d->AdapterLuid.LowPart = luid;
+    d->AdapterLuid.HighPart = 0;
+}
+
+int find_gpu_slot(void* obj) {
+    uintptr_t v = reinterpret_cast<uintptr_t>(obj);
+    for (size_t i = 0; i < GPU_OBJ_SLOTS; ++i) {
+        if (g_gpu_obj[i].load(std::memory_order_acquire) == reinterpret_cast<void*>(v)) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_adapter_desc_slot(void* self, void* out, size_t orig_slot, bool write_flags) {
+    int slot = find_gpu_slot(self);
+    void* orig = slot >= 0 ? g_gpu_orig_vt[slot].load(std::memory_order_acquire) : nullptr;
+    if (!orig || !out) return static_cast<HRESULT>(0x80004003L);
+    auto fn = reinterpret_cast<AdapterDescFn>(static_cast<void**>(orig)[orig_slot]);
+    HRESULT hr = fn ? fn(self, out) : static_cast<HRESULT>(0x80004003L);
+    if (SUCCEEDED(hr)) {
+        uint32_t idx = slot >= 0 ? g_gpu_idx[slot].load(std::memory_order_acquire) : 0;
+        auto* base = reinterpret_cast<DxgiAdapterDescLite*>(out);
+        fill_dxgi_desc(base, idx);
+        if (write_flags) reinterpret_cast<DxgiAdapterDesc1Lite*>(out)->Flags = 0;
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_adapter_desc(void* self, void* out) {
+    return dxgi_adapter_desc_slot(self, out, 8, false);
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_adapter_desc1(void* self, void* out) {
+    return dxgi_adapter_desc_slot(self, out, 10, true);
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_adapter_desc2(void* self, void* out) {
+    return dxgi_adapter_desc_slot(self, out, 11, true);
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_adapter_desc3(void* self, void* out) {
+    return dxgi_adapter_desc_slot(self, out, 18, true);
+}
+
+void patch_adapter_vtable(void* obj, uint32_t idx) {
+    if (!obj || !config::rand_hwid()) return;
+    void** vt = *reinterpret_cast<void***>(obj);
+    if (!vt || vt[8] == reinterpret_cast<void*>(&dxgi_adapter_desc)) return;
+    uint32_t n = g_gpu_cursor.fetch_add(1, std::memory_order_relaxed);
+    size_t slot = n % GPU_OBJ_SLOTS;
+    g_gpu_obj[slot].store(obj, std::memory_order_release);
+    g_gpu_orig_vt[slot].store(vt, std::memory_order_release);
+    g_gpu_idx[slot].store(idx, std::memory_order_release);
+    auto nv = static_cast<void**>(VirtualAlloc(nullptr, 32 * sizeof(void*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!nv) return;
+    for (size_t i = 0; i < 32; ++i) nv[i] = vt[i];
+    nv[8] = reinterpret_cast<void*>(&dxgi_adapter_desc);
+    nv[10] = reinterpret_cast<void*>(&dxgi_adapter_desc1);
+    nv[11] = reinterpret_cast<void*>(&dxgi_adapter_desc2);
+    nv[18] = reinterpret_cast<void*>(&dxgi_adapter_desc3);
+    *reinterpret_cast<void***>(obj) = nv;
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_enum_adapters(void* self, UINT idx, void** pp_adapter) {
+    void* orig = g_factory_orig_vt.load(std::memory_order_acquire);
+    if (!orig) return static_cast<HRESULT>(0x80004003L);
+    auto fn = reinterpret_cast<EnumAdaptersFn>(static_cast<void**>(orig)[7]);
+    HRESULT hr = fn ? fn(self, idx, pp_adapter) : static_cast<HRESULT>(0x80004003L);
+    if (SUCCEEDED(hr) && pp_adapter && *pp_adapter) patch_adapter_vtable(*pp_adapter, idx);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE dxgi_enum_adapters1(void* self, UINT idx, void** pp_adapter) {
+    void* orig = g_factory_orig_vt.load(std::memory_order_acquire);
+    if (!orig) return static_cast<HRESULT>(0x80004003L);
+    auto fn = reinterpret_cast<EnumAdaptersFn>(static_cast<void**>(orig)[12]);
+    HRESULT hr = fn ? fn(self, idx, pp_adapter) : static_cast<HRESULT>(0x80004003L);
+    if (SUCCEEDED(hr) && pp_adapter && *pp_adapter) patch_adapter_vtable(*pp_adapter, idx);
+    return hr;
+}
+
+void patch_factory_vtable(void* obj, size_t slots) {
+    if (!obj || !config::rand_hwid()) return;
+    void** vt = *reinterpret_cast<void***>(obj);
+    if (!vt || slots < 14) return;
+    if (vt[7] == reinterpret_cast<void*>(&dxgi_enum_adapters)) return;
+    void* expected = nullptr;
+    g_factory_orig_vt.compare_exchange_strong(expected, vt, std::memory_order_acq_rel);
+    auto nv = static_cast<void**>(VirtualAlloc(nullptr, slots * sizeof(void*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!nv) return;
+    for (size_t i = 0; i < slots; ++i) nv[i] = vt[i];
+    nv[7] = reinterpret_cast<void*>(&dxgi_enum_adapters);
+    nv[12] = reinterpret_cast<void*>(&dxgi_enum_adapters1);
+    *reinterpret_cast<void***>(obj) = nv;
+}
+
+HRESULT WINAPI hook_create_dxgi(const void* riid, void** factory) {
+    auto fn = reinterpret_cast<CreateDxgiFn>(g_create_dxgi.load(std::memory_order_acquire));
+    if (!fn) return static_cast<HRESULT>(0x80004003L);
+    HRESULT hr = fn(riid, factory);
+    if (SUCCEEDED(hr) && factory && *factory && config::rand_hwid()) patch_factory_vtable(*factory, 14);
+    return hr;
+}
+
+HRESULT WINAPI hook_create_dxgi1(const void* riid, void** factory) {
+    auto fn = reinterpret_cast<CreateDxgi1Fn>(g_create_dxgi1.load(std::memory_order_acquire));
+    if (!fn) return static_cast<HRESULT>(0x80004003L);
+    HRESULT hr = fn(riid, factory);
+    if (SUCCEEDED(hr) && factory && *factory && config::rand_hwid()) patch_factory_vtable(*factory, 14);
+    return hr;
+}
+
+HRESULT WINAPI hook_create_dxgi2(UINT flags, const void* riid, void** factory) {
+    auto fn = reinterpret_cast<CreateDxgi2Fn>(g_create_dxgi2.load(std::memory_order_acquire));
+    if (!fn) return static_cast<HRESULT>(0x80004003L);
+    HRESULT hr = fn(flags, riid, factory);
+    if (SUCCEEDED(hr) && factory && *factory && config::rand_hwid()) patch_factory_vtable(*factory, 27);
+    return hr;
+}
+
 // --- Hidden profile registry key -------------------------------------------
 // The persisted seed lives under HKCU\Software\Emu4080. Nothing outside this
 // module should be able to open it or see it while enumerating Software.
@@ -1337,6 +1698,26 @@ uintptr_t wrap_import(const char* symbol, uintptr_t real) {
     if (std::strcmp(symbol, "RegCloseKey") == 0) {
         set_once(g_reg_close, real);
         return reinterpret_cast<uintptr_t>(&hook_reg_close);
+    }
+    if (std::strcmp(symbol, "EnumDisplayDevicesW") == 0) {
+        set_once(g_enum_disp_dev_w, real);
+        return reinterpret_cast<uintptr_t>(&hook_enum_disp_dev_w);
+    }
+    if (std::strcmp(symbol, "EnumDisplayDevicesA") == 0) {
+        set_once(g_enum_disp_dev_a, real);
+        return reinterpret_cast<uintptr_t>(&hook_enum_disp_dev_a);
+    }
+    if (std::strcmp(symbol, "CreateDXGIFactory") == 0) {
+        set_once(g_create_dxgi, real);
+        return reinterpret_cast<uintptr_t>(&hook_create_dxgi);
+    }
+    if (std::strcmp(symbol, "CreateDXGIFactory1") == 0) {
+        set_once(g_create_dxgi1, real);
+        return reinterpret_cast<uintptr_t>(&hook_create_dxgi1);
+    }
+    if (std::strcmp(symbol, "CreateDXGIFactory2") == 0) {
+        set_once(g_create_dxgi2, real);
+        return reinterpret_cast<uintptr_t>(&hook_create_dxgi2);
     }
     if (!config::rand_hwid()) return 0;
     if (std::strcmp(symbol, "GetSystemFirmwareTable") == 0) {
