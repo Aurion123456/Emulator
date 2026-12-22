@@ -103,6 +103,18 @@ using LoadLibWFn = HMODULE(WINAPI*)(LPCWSTR);
 using LoadLibExAFn = HMODULE(WINAPI*)(LPCSTR, HANDLE, DWORD);
 using LoadLibExWFn = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
 using LdrLoadDllFn = NTSTATUS(NTAPI*)(PWSTR, PULONG, PVOID, PHANDLE);
+struct ClientId {
+    HANDLE UniqueProcess;
+    HANDLE UniqueThread;
+};
+using NtOpenThreadFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ClientId*);
+using NtOpenProcessFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ClientId*);
+using NtThreadOpFn = NTSTATUS(NTAPI*)(HANDLE, PULONG);
+using NtSetCtxThreadFn = NTSTATUS(NTAPI*)(HANDLE, PCONTEXT);
+using NtReadVmFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+using NtWriteVmFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+using NtFreeVmFn = NTSTATUS(NTAPI*)(HANDLE, PVOID*, PSIZE_T, ULONG);
+using NtDupObjFn = NTSTATUS(NTAPI*)(HANDLE, HANDLE, HANDLE, PHANDLE, ACCESS_MASK, ULONG, ULONG);
 
 struct NtAnsiString {
     USHORT Length;
@@ -220,6 +232,15 @@ std::atomic<void*> g_load_lib_w{nullptr};
 std::atomic<void*> g_load_lib_ex_a{nullptr};
 std::atomic<void*> g_load_lib_ex_w{nullptr};
 std::atomic<void*> g_ldr_load_dll{nullptr};
+std::atomic<void*> g_nt_openthread{nullptr};
+std::atomic<void*> g_nt_openprocess{nullptr};
+std::atomic<void*> g_nt_suspend{nullptr};
+std::atomic<void*> g_nt_resume{nullptr};
+std::atomic<void*> g_nt_setctx{nullptr};
+std::atomic<void*> g_nt_readvm{nullptr};
+std::atomic<void*> g_nt_writevm{nullptr};
+std::atomic<void*> g_nt_freevm{nullptr};
+std::atomic<void*> g_nt_dupobj{nullptr};
 
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
@@ -1416,6 +1437,111 @@ NTSTATUS WINAPI ldr_load_dll(PWSTR path, PULONG flags, PVOID name_raw, PHANDLE o
     return fn ? fn(path, flags, name_raw, out) : static_cast<NTSTATUS>(0xC0000135L);
 }
 
+constexpr NTSTATUS STATUS_ACCESS_DENIED_VAL = static_cast<NTSTATUS>(0xC0000022L);
+constexpr NTSTATUS STATUS_INVALID_PARAMETER_VAL = static_cast<NTSTATUS>(0xC000000DL);
+
+bool hidden_thread_handle(HANDLE thread) {
+    return config::stealth() && thread && state::is_hidden_tid(GetThreadId(thread));
+}
+
+bool range_hits_hidden(const void* base, SIZE_T len) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(base);
+    if (!a) return false;
+    if (is_hidden_addr(a)) return true;
+    if (len == 0) return false;
+    if (len - 1 > UINTPTR_MAX - a) return true;
+    return is_hidden_addr(a + len - 1);
+}
+
+NTSTATUS WINAPI nt_open_thread(PHANDLE out, ACCESS_MASK access, PVOID oa, ClientId* cid) {
+    if (config::stealth() && cid && cid->UniqueThread &&
+        state::is_hidden_tid(static_cast<DWORD>(reinterpret_cast<uintptr_t>(cid->UniqueThread)))) {
+        if (out) *out = nullptr;
+        return STATUS_INVALID_PARAMETER_VAL;
+    }
+    auto fn = reinterpret_cast<NtOpenThreadFn>(g_nt_openthread.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa, cid) : STATUS_INVALID_PARAMETER_VAL;
+}
+
+NTSTATUS WINAPI nt_open_process(PHANDLE out, ACCESS_MASK access, PVOID oa, ClientId* cid) {
+    auto fn = reinterpret_cast<NtOpenProcessFn>(g_nt_openprocess.load(std::memory_order_acquire));
+    if (!fn) return STATUS_INVALID_PARAMETER_VAL;
+    NTSTATUS st = fn(out, access, oa, cid);
+    if (st >= 0 && config::stealth() && config::multi_instance() && cid && out && *out) {
+        uintptr_t pid = reinterpret_cast<uintptr_t>(cid->UniqueProcess);
+        if (pid != GetCurrentProcessId()) {
+            wchar_t path[MAX_PATH]{};
+            DWORD sz = MAX_PATH;
+            bool hide = false;
+            if (QueryFullProcessImageNameW(*out, 0, path, &sz)) {
+                const wchar_t* base = path;
+                for (const wchar_t* p = path; *p; ++p) {
+                    if (*p == L'\\' || *p == L'/') base = p + 1;
+                }
+                hide = _wcsicmp(base, L"RobloxPlayerBeta.exe") == 0;
+            }
+            if (hide) {
+                CloseHandle(*out);
+                *out = nullptr;
+                return STATUS_ACCESS_DENIED_VAL;
+            }
+        }
+    }
+    return st;
+}
+
+NTSTATUS WINAPI nt_suspend(HANDLE thread, PULONG prev) {
+    if (hidden_thread_handle(thread)) return STATUS_ACCESS_DENIED_VAL;
+    auto fn = reinterpret_cast<NtThreadOpFn>(g_nt_suspend.load(std::memory_order_acquire));
+    return fn ? fn(thread, prev) : STATUS_ACCESS_DENIED_VAL;
+}
+
+NTSTATUS WINAPI nt_resume(HANDLE thread, PULONG prev) {
+    if (hidden_thread_handle(thread)) return STATUS_ACCESS_DENIED_VAL;
+    auto fn = reinterpret_cast<NtThreadOpFn>(g_nt_resume.load(std::memory_order_acquire));
+    return fn ? fn(thread, prev) : STATUS_ACCESS_DENIED_VAL;
+}
+
+NTSTATUS WINAPI nt_set_ctx(HANDLE thread, PCONTEXT ctx) {
+    if (hidden_thread_handle(thread)) return STATUS_ACCESS_DENIED_VAL;
+    auto fn = reinterpret_cast<NtSetCtxThreadFn>(g_nt_setctx.load(std::memory_order_acquire));
+    return fn ? fn(thread, ctx) : STATUS_ACCESS_DENIED_VAL;
+}
+
+NTSTATUS WINAPI nt_read_vm(HANDLE process, PVOID base, PVOID buf, SIZE_T len, PSIZE_T got) {
+    if (config::stealth() && is_self_proc(process) && range_hits_hidden(base, len)) {
+        if (got) *got = 0;
+        return STATUS_ACCESS_DENIED_VAL;
+    }
+    auto fn = reinterpret_cast<NtReadVmFn>(g_nt_readvm.load(std::memory_order_acquire));
+    return fn ? fn(process, base, buf, len, got) : STATUS_ACCESS_DENIED_VAL;
+}
+
+NTSTATUS WINAPI nt_write_vm(HANDLE process, PVOID base, PVOID buf, SIZE_T len, PSIZE_T written) {
+    if (config::stealth() && is_self_proc(process) && range_hits_hidden(base, len)) {
+        if (written) *written = 0;
+        return STATUS_ACCESS_DENIED_VAL;
+    }
+    auto fn = reinterpret_cast<NtWriteVmFn>(g_nt_writevm.load(std::memory_order_acquire));
+    return fn ? fn(process, base, buf, len, written) : STATUS_ACCESS_DENIED_VAL;
+}
+
+NTSTATUS WINAPI nt_free_vm(HANDLE process, PVOID* base, PSIZE_T size, ULONG type) {
+    if (config::stealth() && is_self_proc(process) && base && *base &&
+        is_hidden_addr(reinterpret_cast<uintptr_t>(*base))) {
+        return STATUS_ACCESS_DENIED_VAL;
+    }
+    auto fn = reinterpret_cast<NtFreeVmFn>(g_nt_freevm.load(std::memory_order_acquire));
+    return fn ? fn(process, base, size, type) : STATUS_ACCESS_DENIED_VAL;
+}
+
+NTSTATUS WINAPI nt_dup_obj(HANDLE src_proc, HANDLE src_handle, HANDLE dst_proc, PHANDLE dst_handle,
+                           ACCESS_MASK access, ULONG attrs, ULONG opts) {
+    if (hidden_thread_handle(src_handle)) return STATUS_ACCESS_DENIED_VAL;
+    auto fn = reinterpret_cast<NtDupObjFn>(g_nt_dupobj.load(std::memory_order_acquire));
+    return fn ? fn(src_proc, src_handle, dst_proc, dst_handle, access, attrs, opts) : STATUS_ACCESS_DENIED_VAL;
+}
+
 BOOL WINAPI thr32_first(HANDLE snap_h, LPTHREADENTRY32 te) {
     auto first_fn = reinterpret_cast<Thr32Fn>(g_thr32f.load(std::memory_order_acquire));
     auto next_fn = reinterpret_cast<Thr32Fn>(g_thr32n.load(std::memory_order_acquire));
@@ -1736,6 +1862,24 @@ bool hook(const char* name, void* real, void** out) {
         {"NtGetContextThread", g_ntgct, reinterpret_cast<void*>(&nt_gct)},
         {"NtSetInformationThread", g_ntsit, reinterpret_cast<void*>(&nt_sit)},
         {"NtOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
+        {"NtOpenThread", g_nt_openthread, reinterpret_cast<void*>(&nt_open_thread)},
+        {"ZwOpenThread", g_nt_openthread, reinterpret_cast<void*>(&nt_open_thread)},
+        {"NtOpenProcess", g_nt_openprocess, reinterpret_cast<void*>(&nt_open_process)},
+        {"ZwOpenProcess", g_nt_openprocess, reinterpret_cast<void*>(&nt_open_process)},
+        {"NtSuspendThread", g_nt_suspend, reinterpret_cast<void*>(&nt_suspend)},
+        {"ZwSuspendThread", g_nt_suspend, reinterpret_cast<void*>(&nt_suspend)},
+        {"NtResumeThread", g_nt_resume, reinterpret_cast<void*>(&nt_resume)},
+        {"ZwResumeThread", g_nt_resume, reinterpret_cast<void*>(&nt_resume)},
+        {"NtSetContextThread", g_nt_setctx, reinterpret_cast<void*>(&nt_set_ctx)},
+        {"ZwSetContextThread", g_nt_setctx, reinterpret_cast<void*>(&nt_set_ctx)},
+        {"NtReadVirtualMemory", g_nt_readvm, reinterpret_cast<void*>(&nt_read_vm)},
+        {"ZwReadVirtualMemory", g_nt_readvm, reinterpret_cast<void*>(&nt_read_vm)},
+        {"NtWriteVirtualMemory", g_nt_writevm, reinterpret_cast<void*>(&nt_write_vm)},
+        {"ZwWriteVirtualMemory", g_nt_writevm, reinterpret_cast<void*>(&nt_write_vm)},
+        {"NtFreeVirtualMemory", g_nt_freevm, reinterpret_cast<void*>(&nt_free_vm)},
+        {"ZwFreeVirtualMemory", g_nt_freevm, reinterpret_cast<void*>(&nt_free_vm)},
+        {"NtDuplicateObject", g_nt_dupobj, reinterpret_cast<void*>(&nt_dup_obj)},
+        {"ZwDuplicateObject", g_nt_dupobj, reinterpret_cast<void*>(&nt_dup_obj)},
         {"ZwQuerySystemInformation", g_ntqsi, reinterpret_cast<void*>(&nt_qsi)},
         {"ZwQueryVirtualMemory", g_ntqvm, reinterpret_cast<void*>(&nt_qvm)},
         {"ZwProtectVirtualMemory", g_ntpvm, reinterpret_cast<void*>(&nt_pvm)},
@@ -1871,6 +2015,24 @@ uintptr_t wrapper_for(const char* symbol) {
         {"NtGetContextThread", reinterpret_cast<void*>(&nt_gct)},
         {"NtSetInformationThread", reinterpret_cast<void*>(&nt_sit)},
         {"NtOpenSection", reinterpret_cast<void*>(&nt_open_sec)},
+        {"NtOpenThread", reinterpret_cast<void*>(&nt_open_thread)},
+        {"ZwOpenThread", reinterpret_cast<void*>(&nt_open_thread)},
+        {"NtOpenProcess", reinterpret_cast<void*>(&nt_open_process)},
+        {"ZwOpenProcess", reinterpret_cast<void*>(&nt_open_process)},
+        {"NtSuspendThread", reinterpret_cast<void*>(&nt_suspend)},
+        {"ZwSuspendThread", reinterpret_cast<void*>(&nt_suspend)},
+        {"NtResumeThread", reinterpret_cast<void*>(&nt_resume)},
+        {"ZwResumeThread", reinterpret_cast<void*>(&nt_resume)},
+        {"NtSetContextThread", reinterpret_cast<void*>(&nt_set_ctx)},
+        {"ZwSetContextThread", reinterpret_cast<void*>(&nt_set_ctx)},
+        {"NtReadVirtualMemory", reinterpret_cast<void*>(&nt_read_vm)},
+        {"ZwReadVirtualMemory", reinterpret_cast<void*>(&nt_read_vm)},
+        {"NtWriteVirtualMemory", reinterpret_cast<void*>(&nt_write_vm)},
+        {"ZwWriteVirtualMemory", reinterpret_cast<void*>(&nt_write_vm)},
+        {"NtFreeVirtualMemory", reinterpret_cast<void*>(&nt_free_vm)},
+        {"ZwFreeVirtualMemory", reinterpret_cast<void*>(&nt_free_vm)},
+        {"NtDuplicateObject", reinterpret_cast<void*>(&nt_dup_obj)},
+        {"ZwDuplicateObject", reinterpret_cast<void*>(&nt_dup_obj)},
         {"ZwQuerySystemInformation", reinterpret_cast<void*>(&nt_qsi)},
         {"ZwQueryVirtualMemory", reinterpret_cast<void*>(&nt_qvm)},
         {"ZwProtectVirtualMemory", reinterpret_cast<void*>(&nt_pvm)},

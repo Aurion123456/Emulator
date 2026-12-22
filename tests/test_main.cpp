@@ -215,6 +215,11 @@ void test_hwid_surfaces() {
     std::memcpy(again, orig, sizeof(again));
     hwid::spoof_smbios(again, 8 + tlen, 0x12345678u);
     CHECK(std::memcmp(again, buf, 8 + tlen) == 0);
+    CHECK(hwid::wrap_import("RegEnumKeyExW", 0) != 0);
+    CHECK(hwid::wrap_import("RegEnumKeyExA", 0) != 0);
+    CHECK(hwid::wrap_import("RegQueryInfoKeyW", 0) != 0);
+    CHECK(hwid::wrap_import("RegQueryInfoKeyA", 0) != 0);
+    CHECK(hwid::wrap_import("RegCloseKey", 0) != 0);
     uint8_t other[128]{};
     std::memcpy(other, orig, sizeof(other));
     hwid::spoof_smbios(other, 8 + tlen, 0x12345679u);
@@ -307,6 +312,16 @@ void test_probes() {
     CHECK(probes::wrapper_for("LoadLibraryW") != 0);
     CHECK(probes::wrapper_for("LoadLibraryExA") != 0);
     CHECK(probes::wrapper_for("LdrLoadDll") != 0);
+    CHECK(probes::wrapper_for("NtOpenThread") != 0);
+    CHECK(probes::wrapper_for("ZwOpenThread") != 0);
+    CHECK(probes::wrapper_for("NtOpenProcess") != 0);
+    CHECK(probes::wrapper_for("NtSuspendThread") != 0);
+    CHECK(probes::wrapper_for("NtResumeThread") != 0);
+    CHECK(probes::wrapper_for("NtSetContextThread") != 0);
+    CHECK(probes::wrapper_for("NtReadVirtualMemory") != 0);
+    CHECK(probes::wrapper_for("NtWriteVirtualMemory") != 0);
+    CHECK(probes::wrapper_for("NtFreeVirtualMemory") != 0);
+    CHECK(probes::wrapper_for("NtDuplicateObject") != 0);
     CHECK(probes::wrapper_for("ZwQueryInformationProcess") != 0);
     CHECK(probes::wrapper_for("RegQueryValueExA") != 0);
     CHECK(probes::wrapper_for("RegQueryValueExW") != 0);
