@@ -2891,6 +2891,8 @@ uint64_t dr_watch_target() {
     return g_dr_target;
 }
 
+std::atomic<DWORD> g_dr_arming_tids[2]{};
+
 void arm_thread_dr(DWORD tid, uint64_t target) {
     if (!tid || !target) return;
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
@@ -2908,18 +2910,23 @@ void arm_thread_dr(DWORD tid, uint64_t target) {
     CloseHandle(h);
 }
 
-DWORD WINAPI dr_arming_loop(LPVOID) {
+DWORD WINAPI dr_arming_loop(LPVOID param) {
+    const size_t slot = (reinterpret_cast<uintptr_t>(param) & 1u);
     const DWORD self = GetCurrentThreadId();
+    g_dr_arming_tids[slot].store(self, std::memory_order_release);
     const DWORD pid = GetCurrentProcessId();
     for (;;) {
+        const DWORD peer = g_dr_arming_tids[slot ^ 1u].load(std::memory_order_acquire);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             THREADENTRY32 te{};
             te.dwSize = sizeof(te);
             if (Thread32First(snap, &te)) {
                 do {
-                    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self)
+                    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self &&
+                        (peer == 0 || te.th32ThreadID != peer)) {
                         arm_thread_dr(te.th32ThreadID, g_dr_target);
+                    }
                 } while (Thread32Next(snap, &te));
             }
             CloseHandle(snap);
@@ -2942,8 +2949,8 @@ void start_dr_arming() {
         // A single loop would leave itself unarmed (a thread cannot suspend
         // and recontext itself), and a one-shot arm races thread creation.
         HANDLE threads[2]{};
-        for (HANDLE& t : threads) {
-            t = CreateThread(nullptr, 0, dr_arming_loop, nullptr, 0, nullptr);
+        for (size_t i = 0; i < 2; ++i) {
+            threads[i] = CreateThread(nullptr, 0, dr_arming_loop, reinterpret_cast<LPVOID>(i), 0, nullptr);
         }
         for (const HANDLE t : threads) {
             if (!t) continue;

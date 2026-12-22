@@ -408,28 +408,48 @@ void det_snapshot() {
 
 void record_stat(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller);
 
+std::atomic<uint32_t> g_det_owner_tid{0};
+
+struct DetLockGuard {
+    bool locked = false;
+    bool active = false;
+    ~DetLockGuard() {
+        if (active) g_det_owner_tid.store(0, std::memory_order_release);
+        if (locked) LeaveCriticalSection(&g_sink.cs);
+    }
+};
+
 void det(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, uint64_t a0, uint64_t a1, uint64_t a2,
          uint64_t a3) {
     record_stat(source, kind, verdict, caller);
     if (!g_active.load(std::memory_order_acquire)) return;
+    const uint32_t tid = GetCurrentThreadId();
+    if (g_det_owner_tid.load(std::memory_order_acquire) == tid) return;
 
     Globals& g = g_sink;
-    if (g.cs_ok) EnterCriticalSection(&g.cs);
+    DetLockGuard guard;
+    if (g.cs_ok) {
+        // Never block here: hooks run inside suspended or loader-locked threads.
+        if (!TryEnterCriticalSection(&g.cs)) {
+            if (g.hdr) ++g.hdr->drop;
+            return;
+        }
+        guard.locked = true;
+    }
+    guard.active = true;
+    g_det_owner_tid.store(tid, std::memory_order_release);
 
     int64_t now = qpc_now();
     int64_t t0 = state::t0();
     int64_t freq = qpc_freq();
     uint64_t ms = (now > t0 && freq > 0) ? static_cast<uint64_t>((now - t0) * 1000LL / freq) : 0;
-    uint32_t tid = GetCurrentThreadId();
 
     if (!rate_gate(g, kind, tid, ms)) {
         if (g.hdr) g.hdr->rate = g.rate_drop;
-        if (g.cs_ok) LeaveCriticalSection(&g.cs);
         return;
     }
     if (is_repeat(g, source, kind, verdict, caller, a0, ms)) {
         if (g.hdr) ++g.hdr->drop;
-        if (g.cs_ok) LeaveCriticalSection(&g.cs);
         return;
     }
 
@@ -465,8 +485,6 @@ void det(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t caller, u
         g.hdr->heat = g.heat;
     }
     emit_json(g, ev, ms);
-
-    if (g.cs_ok) LeaveCriticalSection(&g.cs);
 }
 
 void trace(const char* text) {
