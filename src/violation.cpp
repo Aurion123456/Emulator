@@ -1,5 +1,6 @@
 #include "violation.hpp"
 #include "config.hpp"
+#include "probes.hpp"
 #include "profile.hpp"
 #include "state.hpp"
 #include "win.hpp"
@@ -371,6 +372,9 @@ bool tick() {
 DWORD WINAPI fixer_thread(LPVOID) {
     state::add_hidden_tid(GetCurrentThreadId());
     for (;;) {
+        // Piggyback the stock DR watchpoint refresh on this watchdog: it is
+        // already a hidden, long-lived thread, so no extra thread is needed.
+        probes::service_dr_arming();
         const bool active = tick();
         const uint64_t last = g_last_active_ms.load(std::memory_order_acquire);
         // Stay at the fast poll for a short grace window after a context
@@ -491,8 +495,12 @@ bool from_arbiter(uintptr_t base, uintptr_t& ctx_out) {
 
 void spawn() {
     if (!config::violation_enable()) return;
-    HANDLE t = CreateThread(nullptr, 0, fixer_thread, nullptr, 0, nullptr);
-    if (t) CloseHandle(t);
+    DWORD tid = 0;
+    HANDLE t = CreateThread(nullptr, 0, fixer_thread, nullptr, 0, &tid);
+    if (t) {
+        state::add_hidden_tid(tid);
+        CloseHandle(t);
+    }
 }
 
 void snapshot(Snapshot& out) {

@@ -34,8 +34,14 @@ bool wr(uint8_t* dst, const uint8_t* src, size_t len, DWORD prot) {
         uint8_t* at = dst + done;
         size_t part = bounded(at, len - done);
         DWORD old = 0;
-        if (!VirtualProtect(at, part, PAGE_EXECUTE_READWRITE, &old)) {
+        if (!VirtualProtect(at, part, PAGE_READWRITE, &old)) {
             return false;
+        }
+        // Keep executable pages executable while patching: other threads and
+        // our own follow-up calls may run code sharing the page.
+        if ((old & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
+            DWORD tmp = 0;
+            if (!VirtualProtect(at, part, PAGE_EXECUTE_READWRITE, &tmp)) return false;
         }
         std::memcpy(at, src + done, part);
         if (!FlushInstructionCache(GetCurrentProcess(), at, part)) {
@@ -62,8 +68,12 @@ bool wr_zero(uint8_t* dst, size_t len, DWORD prot) {
         uint8_t* at = dst + done;
         size_t part = bounded(at, len - done);
         DWORD old = 0;
-        if (!VirtualProtect(at, part, PAGE_EXECUTE_READWRITE, &old)) {
+        if (!VirtualProtect(at, part, PAGE_READWRITE, &old)) {
             return false;
+        }
+        if ((old & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
+            DWORD tmp = 0;
+            if (!VirtualProtect(at, part, PAGE_EXECUTE_READWRITE, &tmp)) return false;
         }
         std::memset(at, 0, part);
         if (!FlushInstructionCache(GetCurrentProcess(), at, part)) {

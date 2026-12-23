@@ -1,6 +1,70 @@
 # Changelog
 
-All notable changes for **2026-12-22** are documented here.
+All notable changes for **2026-12-22** and **2026-12-23** are documented here.
+
+## [Unreleased] — 2026-12-23
+
+Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
+
+### Anti-Detection Audit Hardening (2026-12-23)
+
+- **Module-owned trampoline pool**: ntdll inline hooks and other injected stubs
+  now allocate from the image's own `MEM_IMAGE` `.tramp` section instead of
+  per-target private RWX allocations. The pool is toggled per allocation and
+  ends RX, eliminating persistent private executable pages from memory scans.
+- **Executable-safe patching**: page-protection changes keep executable pages
+  executable while patched (`PAGE_EXECUTE_READWRITE`, original protection
+  restored immediately); non-executable pages use `PAGE_READWRITE`. No page is
+  left RWX.
+- **Relay page hardening**: the raw-syscall relay page is allocated RW, switched
+  to RX only after population, freed if no stubs are patched, and registered as
+  a hidden region so process memory queries do not expose it.
+- **Native hidden-region filtering**: `NtQueryVirtualMemory` now denies hidden
+  addresses for classes 2, 3, and 6 on the current process and zeroes
+  `MemoryWorkingSetExInformation` entries (class 4) that reference hidden pages.
+- **Real clocks in stealth**: removed per-clock virtual-time smoothing for
+  `GetTickCount(64)`, `QueryPerformanceCounter`, `QueryUnbiasedInterruptTime`,
+  and wall-time APIs. Clocks pass real values through so client timing stays
+  coherent with the service timing table and server time. Timing detlog events
+  are only recorded while the diagnostics ring is active.
+- **Single DR arming path**: removed the two persistent data-breakpoint arming
+  loops. The existing violation watchdog calls `probes::service_dr_arming()`
+  every tick, arms each new thread once, prunes dead TIDs, and skips
+  already-armed threads.
+- **Stock DR watchpoint preserved**: `scrub_debug_context()` keeps the matching
+  stock DR0/DR7 watchpoint visible and clears only foreign DR1..DR3 and DR6,
+  removing a contradiction between reported and actual debug-register state.
+- **Helper thread hiding**: all remaining `CreateThread` sites (module watcher,
+  LOD loader, service reporter, violation watchdog, console UI) register their
+  TIDs as hidden. Hidden region capacity raised `16 → 32`, hidden TID capacity
+  raised `16 → 24`.
+- **Stealth process-surface cleanup**: the unhandled-exception filter is no
+  longer registered while stealth is active (its callback pointed into the
+  hidden module and could not write diagnostics anyway). Compiled default for
+  `win_crash_dialog` changed to `false` to match `emu.ini`.
+- **Module trust watcher fix**: liveness checks now use
+  `probes::query_committed_raw()` through the original `NtQueryVirtualMemory`
+  trampoline, because the hidden module's masked mapping otherwise looked like
+  `MEM_FREE` to `VirtualQuery`.
+- **Watchdog write reduction**: `violation::fixer_thread` only repairs guard
+  bits or `state_mode` when they are wrong, avoiding repeated `VirtualProtect`
+  toggles on an already-clean context.
+- **PEB module list**: removed the stealth `shim_module_list()` call from
+  initialization; hiding the module no longer relies on rewriting the loader's
+  list.
+
+### Fixed (2026-12-23)
+
+- **Roblox startup crash during ntdll hook installation**:
+  `install_nt_inline()` now builds every trampoline in the `.tramp` pool before
+  patching any ntdll export, then patches prologues in a second pass while
+  keeping the page executable. Previously patching a page to `PAGE_READWRITE`
+  stripped execute permission from live ntdll `.text` and terminated the client,
+  and patching `NtProtectVirtualMemory` before its trampoline existed/executed
+  broke the follow-up protection restore.
+- **Boot diagnostics**: added prep-stage trace markers around TLS callbacks,
+  image hooks, and service installation to localize startup failures when
+  `debug_log` is enabled.
 
 ## [Unreleased] — 2026-12-22
 

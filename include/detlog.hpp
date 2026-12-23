@@ -86,6 +86,8 @@ static_assert(sizeof(DetHeader) == 56);
 inline constexpr size_t K_SECTION_SIZE = sizeof(DetHeader) + static_cast<size_t>(K_CAPACITY) * sizeof(DetEvent);
 
 bool enabled();
+// True when the in-memory diagnostics ring is active (debug console/log/observe).
+bool active();
 void det_init();
 void det_close();
 void det_snapshot();

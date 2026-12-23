@@ -1,6 +1,7 @@
 #include "probes.hpp"
 #include "config.hpp"
 #include "detlog.hpp"
+#include "hooks.hpp"
 #include "hwid.hpp"
 #include "image.hpp"
 #include "profile.hpp"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <vector>
 
 namespace probes {
 
@@ -321,6 +323,8 @@ std::atomic<void*> g_create_file2{nullptr};
 std::atomic<void*> g_nt_querydir{nullptr};
 std::atomic<void*> g_nt_querydir_ex{nullptr};
 
+uint64_t dr_watch_target();
+
 struct NtTarget {
     const char* name;
     std::atomic<void*>* slot;
@@ -384,7 +388,7 @@ uint8_t* alloc_relay_page_near(uintptr_t anchor, size_t size) {
                 uintptr_t want = dir > 0 ? align_up(cur) : align_down(cur);
                 if (want >= min_a && want < max_a && want + size <= end) {
                     void* p = VirtualAlloc(reinterpret_cast<LPVOID>(want), size, MEM_COMMIT | MEM_RESERVE,
-                                           PAGE_EXECUTE_READWRITE);
+                                           PAGE_READWRITE);
                     if (p) return static_cast<uint8_t*>(p);
                 }
             }
@@ -412,16 +416,6 @@ uint8_t* alloc_relay_page_near(uintptr_t anchor, size_t size) {
     }
     return nullptr;
 }
-
-std::atomic<uint64_t> g_tick_prev_real{0};
-std::atomic<uint64_t> g_tick_prev_virt{0};
-std::atomic<uint64_t> g_qpc_prev_real{0};
-std::atomic<uint64_t> g_qpc_prev_virt{0};
-std::atomic<uint64_t> g_unb_prev_real{0};
-std::atomic<uint64_t> g_unb_prev_virt{0};
-std::atomic<uint64_t> g_wall_prev_real{0};
-std::atomic<uint64_t> g_wall_prev_virt{0};
-std::atomic<int64_t> g_qpc_freq{0};
 
 constexpr ULONG PROCESS_DEBUG_PORT = 7;
 constexpr ULONG PROCESS_DEBUG_OBJECT_HANDLE = 30;
@@ -1264,132 +1258,68 @@ HWND WINAPI get_shell_window() {
     return r;
 }
 
-uint64_t smooth_atomic_clock(std::atomic<uint64_t>& prev_real_a, std::atomic<uint64_t>& prev_virt_a, uint64_t cur_real,
-                             uint64_t max_jump, uint64_t clamp_step) {
-    uint64_t pr = prev_real_a.load(std::memory_order_acquire);
-    uint64_t pv = prev_virt_a.load(std::memory_order_acquire);
-    if (pr == 0) {
-        prev_real_a.store(cur_real, std::memory_order_release);
-        prev_virt_a.store(cur_real, std::memory_order_release);
-        return cur_real;
-    }
-    uint64_t next_v = smooth_timing_step(pr, cur_real, pv, max_jump, clamp_step);
-    prev_real_a.store(cur_real, std::memory_order_release);
-    prev_virt_a.store(next_v, std::memory_order_release);
-    return next_v;
-}
-
+// Clock hooks pass the real values through. The old per-clock smoothing kept
+// independent virtual bases for QPC, TickCount, interrupt time and wall time:
+// any stall over the clamp threshold made them disagree with each other, with
+// the service Timing1 table (which uses the real QPC) and with server time.
+// Unhooked clocks are self-consistent and carry no virtual-time fingerprint.
 ULONGLONG WINAPI tick() {
     auto fn = reinterpret_cast<Tick64Fn>(g_tick.load(std::memory_order_acquire));
     ULONGLONG r = fn ? fn() : 0;
-    if (config::stealth() && r > 0) {
-        r = smooth_atomic_clock(g_tick_prev_real, g_tick_prev_virt, r, 2000ULL, 16ULL);
+    if (detlog::active()) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), r, 0, 0, 0);
     }
-    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), r, 0, 0, 0);
     return r;
 }
 
 BOOL WINAPI qpc(LARGE_INTEGER* out) {
     auto fn = reinterpret_cast<QpcFn>(g_qpc.load(std::memory_order_acquire));
     BOOL r = fn ? fn(out) : FALSE;
-    if (config::stealth() && r && out && out->QuadPart > 0) {
-        int64_t freq = g_qpc_freq.load(std::memory_order_acquire);
-        if (freq == 0) {
-            LARGE_INTEGER f{};
-            QueryPerformanceFrequency(&f);
-            freq = (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
-            g_qpc_freq.store(freq, std::memory_order_release);
-        }
-        uint64_t max_jump = static_cast<uint64_t>(freq) * 2ULL;
-        uint64_t clamp_step = static_cast<uint64_t>(freq) / 60ULL;
-        if (clamp_step == 0) clamp_step = 1;
-        out->QuadPart = static_cast<LONGLONG>(smooth_atomic_clock(
-            g_qpc_prev_real, g_qpc_prev_virt, static_cast<uint64_t>(out->QuadPart), max_jump, clamp_step));
+    if (detlog::active()) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), static_cast<uint64_t>(r), out ? static_cast<uint64_t>(out->QuadPart) : 0, 0,
+                    0);
     }
-    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), static_cast<uint64_t>(r), out ? static_cast<uint64_t>(out->QuadPart) : 0, 0, 0);
     return r;
 }
 
 BOOL WINAPI unbiased_time(PULONGLONG out) {
     auto fn = reinterpret_cast<UnbiasedFn>(g_unbiased.load(std::memory_order_acquire));
     BOOL r = fn ? fn(out) : FALSE;
-    if (config::stealth() && r && out && *out > 0) {
-        *out = smooth_atomic_clock(g_unb_prev_real, g_unb_prev_virt, *out, 20000000ULL, 160000ULL);
+    if (detlog::active()) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), static_cast<uint64_t>(r), out ? *out : 0, 0, 0);
     }
-    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), static_cast<uint64_t>(r), out ? *out : 0, 0, 0);
     return r;
-}
-
-uint64_t filetime_to_u64(const FILETIME& ft) {
-    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
-}
-
-void u64_to_filetime(uint64_t v, FILETIME& ft) {
-    ft.dwLowDateTime = static_cast<DWORD>(v & 0xFFFFFFFFu);
-    ft.dwHighDateTime = static_cast<DWORD>(v >> 32);
-}
-
-uint64_t smooth_wall_filetime(uint64_t raw) {
-    if (raw == 0) return raw;
-    return smooth_atomic_clock(g_wall_prev_real, g_wall_prev_virt, raw, 20000000ULL, 160000ULL);
 }
 
 void WINAPI precise_ft(LPFILETIME out) {
     auto fn = reinterpret_cast<FileTimeFn>(g_precise_ft.load(std::memory_order_acquire));
     if (fn) fn(out);
-    if (config::stealth() && out) {
-        uint64_t v = smooth_wall_filetime(filetime_to_u64(*out));
-        if (v != 0) u64_to_filetime(v, *out);
+    if (detlog::active()) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), out ? out->dwLowDateTime : 0, out ? out->dwHighDateTime : 0, 0, 0);
     }
-    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), out ? out->dwLowDateTime : 0, out ? out->dwHighDateTime : 0, 0, 0);
 }
 
 void WINAPI sys_ft(LPFILETIME out) {
     auto fn = reinterpret_cast<FileTimeFn>(g_sys_ft.load(std::memory_order_acquire));
     if (fn) fn(out);
-    if (config::stealth() && out) {
-        uint64_t v = smooth_wall_filetime(filetime_to_u64(*out));
-        if (v != 0) u64_to_filetime(v, *out);
+    if (detlog::active()) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), out ? out->dwLowDateTime : 0, out ? out->dwHighDateTime : 0, 0, 0);
     }
-    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), out ? out->dwLowDateTime : 0, out ? out->dwHighDateTime : 0, 0, 0);
 }
 
 void WINAPI sys_time(LPSYSTEMTIME out) {
     auto fn = reinterpret_cast<SysTimeFn>(g_sys_time.load(std::memory_order_acquire));
-    if (!fn) return;
-    fn(out);
-    if (!config::stealth() || !out) return;
-    FILETIME ft{};
-    if (!SystemTimeToFileTime(out, &ft)) return;
-    uint64_t v = smooth_wall_filetime(filetime_to_u64(ft));
-    FILETIME sft{};
-    u64_to_filetime(v, sft);
-    SYSTEMTIME st{};
-    if (FileTimeToSystemTime(&sft, &st)) *out = st;
+    if (fn) fn(out);
 }
 
 void WINAPI local_time(LPSYSTEMTIME out) {
     auto fn = reinterpret_cast<SysTimeFn>(g_local_time.load(std::memory_order_acquire));
-    if (!fn) return;
-    fn(out);
-    if (!config::stealth() || !out) return;
-    SYSTEMTIME utc{};
-    GetSystemTime(&utc);
-    FILETIME ft{};
-    if (!SystemTimeToFileTime(&utc, &ft)) return;
-    uint64_t v = smooth_wall_filetime(filetime_to_u64(ft));
-    FILETIME sft{};
-    u64_to_filetime(v, sft);
-    SYSTEMTIME utc2{};
-    SYSTEMTIME loc{};
-    if (FileTimeToSystemTime(&sft, &utc2) && SystemTimeToTzSpecificLocalTime(nullptr, &utc2, &loc)) {
-        *out = loc;
-    }
+    if (fn) fn(out);
 }
 
 BOOL WINAPI get_thread_times(HANDLE thread, LPFILETIME creation, LPFILETIME exit_time, LPFILETIME kernel,
@@ -1443,10 +1373,12 @@ NTSTATUS WINAPI nt_qsi(ULONG cls, PVOID info, ULONG len, PULONG ret_len) {
 }
 
 NTSTATUS WINAPI nt_qvm(HANDLE process, PVOID base_addr, ULONG cls, PVOID buf, SIZE_T len, PSIZE_T ret_len) {
+    bool self_proc = false;
     if (config::stealth()) {
         HANDLE cur = GetCurrentProcess();
-        bool self_proc = (process == cur || reinterpret_cast<intptr_t>(process) == -1);
-        if (self_proc && cls == 2 && is_hidden_addr(reinterpret_cast<uintptr_t>(base_addr))) {
+        self_proc = (process == cur || reinterpret_cast<intptr_t>(process) == -1);
+        if (self_proc && is_hidden_addr(reinterpret_cast<uintptr_t>(base_addr)) &&
+            (cls == 2 || cls == 3 || cls == 6)) {
             return win::STATUS_INVALID_ADDRESS_VAL;
         }
     }
@@ -1461,6 +1393,19 @@ NTSTATUS WINAPI nt_qvm(HANDLE process, PVOID base_addr, ULONG cls, PVOID buf, SI
             mbi->State = MEM_FREE;
             mbi->Protect = PAGE_NOACCESS;
             mbi->Type = 0;
+        }
+    } else if (config::stealth() && st >= 0 && cls == 4 && buf && len >= 16) {
+        // MemoryWorkingSetExInformation: report hidden pages as invalid.
+        struct WorkingSetEx {
+            PVOID address;
+            ULONG_PTR attributes;
+        };
+        auto* entries = static_cast<WorkingSetEx*>(buf);
+        const size_t count = len / sizeof(WorkingSetEx);
+        for (size_t i = 0; i < count; ++i) {
+            if (is_hidden_addr(reinterpret_cast<uintptr_t>(entries[i].address))) {
+                entries[i].attributes = 0;
+            }
         }
     }
     return st;
@@ -1517,6 +1462,17 @@ NTSTATUS WINAPI nt_qo(HANDLE handle, ULONG cls, PVOID info, ULONG len, PULONG re
 void scrub_debug_context(PCONTEXT ctx) {
     if (!ctx) return;
     if ((ctx->ContextFlags & 0x10u) != 0) {
+        const uint64_t target = dr_watch_target();
+        if (target != 0 && ctx->Dr0 == target) {
+            // Present the same stock watchpoint the thread actually carries;
+            // clearing it here contradicted the armed DR state and was itself
+            // an observable anomaly. Only foreign breakpoints are dropped.
+            ctx->Dr1 = 0;
+            ctx->Dr2 = 0;
+            ctx->Dr3 = 0;
+            ctx->Dr6 = 0;
+            return;
+        }
         ctx->Dr0 = 0;
         ctx->Dr1 = 0;
         ctx->Dr2 = 0;
@@ -2413,8 +2369,10 @@ PVOID WINAPI sym_func_tbl(HANDLE process, DWORD64 addr) {
 DWORD WINAPI tick32() {
     auto fn = reinterpret_cast<Tick32Fn>(g_tick32.load(std::memory_order_acquire));
     DWORD r = fn ? fn() : 0;
-    detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
-                EMU_RETURN_ADDRESS(), r, 0, 0, 0);
+    if (detlog::active()) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::TimingProbe, detlog::DetVerdict::Observed,
+                    EMU_RETURN_ADDRESS(), r, 0, 0, 0);
+    }
     return r;
 }
 
@@ -2565,9 +2523,15 @@ bool install_nt_inline() {
     struct Installed {
         uint8_t* addr;
         uint8_t* tramp;
+        void* wrap;
     };
     Installed installed[32]{};
     size_t count = 0;
+
+    // Phase 1: resolve every stub and build every trampoline before touching
+    // ntdll. The .tramp pool is toggled RX per allocation; once
+    // NtProtectVirtualMemory is itself patched, that toggle would make the
+    // active NtProtect trampoline non-executable mid-call.
     for (size_t ti = 0; ti < target_count; ++ti) {
         const NtTarget& t = targets[ti];
         FARPROC p = GetProcAddress(nt, t.name);
@@ -2583,45 +2547,53 @@ bool install_nt_inline() {
         if (!tramp) {
             if (count >= 32) continue;
             if (!ntdll_stub_shape(addr)) continue;
-            auto* tr = static_cast<uint8_t*>(
-                VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-            if (!tr) continue;
-            std::memcpy(tr, addr, 16);
+            // Trampolines live in the module's own MEM_IMAGE .tramp pool, not
+            // in private RWX/RX allocations an external memory scan can flag.
+            uint8_t code[32]{};
+            std::memcpy(code, addr, 16);
             // RIP-relative indirect jump: must not clobber RAX, the stub has
             // already loaded the syscall number into EAX.
             uint64_t back = reinterpret_cast<uint64_t>(addr + 16);
-            tr[16] = 0xFF;
-            tr[17] = 0x25;
-            tr[18] = 0x00;
-            tr[19] = 0x00;
-            tr[20] = 0x00;
-            tr[21] = 0x00;
-            std::memcpy(tr + 22, &back, 8);
-            DWORD old = 0;
-            if (!VirtualProtect(addr, 16, PAGE_EXECUTE_READWRITE, &old)) {
-                VirtualFree(tr, 0, MEM_RELEASE);
-                continue;
-            }
-            uint8_t jmp[16];
-            std::memset(jmp, 0x90, sizeof(jmp));
-            jmp[0] = 0xFF;
-            jmp[1] = 0x25;
-            jmp[2] = 0x00;
-            jmp[3] = 0x00;
-            jmp[4] = 0x00;
-            jmp[5] = 0x00;
-            uint64_t w = reinterpret_cast<uint64_t>(t.wrap);
-            std::memcpy(jmp + 6, &w, 8);
-            std::memcpy(addr, jmp, sizeof(jmp));
-            FlushInstructionCache(GetCurrentProcess(), addr, 16);
-            DWORD dummy = 0;
-            VirtualProtect(addr, 16, old, &dummy);
+            code[16] = 0xFF;
+            code[17] = 0x25;
+            code[18] = 0x00;
+            code[19] = 0x00;
+            code[20] = 0x00;
+            code[21] = 0x00;
+            std::memcpy(code + 22, &back, 8);
+            auto* tr = static_cast<uint8_t*>(hooks::alloc_image_code(code, 30));
+            if (!tr) continue;
             tramp = tr;
-            installed[count++] = {addr, tramp};
+            installed[count++] = {addr, tramp, t.wrap};
         }
         t.slot->store(tramp, std::memory_order_release);
     }
-    return count != 0;
+
+    // Phase 2: patch the ntdll prologues. The trampolines are already RX and
+    // in place, so VirtualProtect calls routed through patched Nt* entries
+    // keep working in order.
+    size_t patched = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t* addr = installed[i].addr;
+        DWORD old = 0;
+        if (!VirtualProtect(addr, 16, PAGE_EXECUTE_READWRITE, &old)) continue;
+        uint8_t jmp[16];
+        std::memset(jmp, 0x90, sizeof(jmp));
+        jmp[0] = 0xFF;
+        jmp[1] = 0x25;
+        jmp[2] = 0x00;
+        jmp[3] = 0x00;
+        jmp[4] = 0x00;
+        jmp[5] = 0x00;
+        uint64_t w = reinterpret_cast<uint64_t>(installed[i].wrap);
+        std::memcpy(jmp + 6, &w, 8);
+        std::memcpy(addr, jmp, sizeof(jmp));
+        FlushInstructionCache(GetCurrentProcess(), addr, 16);
+        DWORD dummy = 0;
+        VirtualProtect(addr, 16, old, &dummy);
+        ++patched;
+    }
+    return patched != 0;
 }
 
 size_t install_raw_syscall_guard(uint8_t* base) {
@@ -2652,7 +2624,10 @@ size_t install_raw_syscall_guard(uint8_t* base) {
         g_nt_ssn[i].relay = thunk;
     }
     DWORD relay_old = 0;
-    if (!VirtualProtect(relay, 0x1000, PAGE_EXECUTE_READ, &relay_old)) return 0;
+    if (!VirtualProtect(relay, 0x1000, PAGE_EXECUTE_READ, &relay_old)) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
     FlushInstructionCache(GetCurrentProcess(), relay, 0x1000);
 
     size_t patched = 0;
@@ -2694,6 +2669,14 @@ size_t install_raw_syscall_guard(uint8_t* base) {
             off += 9;
         }
     }
+    if (patched == 0) {
+        for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) g_nt_ssn[i].relay = nullptr;
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+    // A private RX page near the image is exactly what an RX memory scanner
+    // looks for; hide it from the process's own virtual-memory queries too.
+    state::add_hidden_region(reinterpret_cast<uintptr_t>(relay), 0x1000);
     return patched;
 }
 
@@ -3141,48 +3124,97 @@ uint64_t dr_watch_target() {
     return g_dr_target;
 }
 
-std::atomic<DWORD> g_dr_arming_tids[2]{};
+constexpr size_t ARMED_SLOTS = 512;
+std::atomic<DWORD> g_armed_tids[ARMED_SLOTS]{};
+std::mutex g_dr_sweep_mu;
+std::atomic<uint64_t> g_dr_last_sweep{0};
+constexpr uint64_t DR_SWEEP_INTERVAL_MS = 250;
 
-void arm_thread_dr(DWORD tid, uint64_t target) {
-    if (!tid || !target) return;
+bool already_armed(DWORD tid) {
+    for (const auto& slot : g_armed_tids) {
+        DWORD v = slot.load(std::memory_order_acquire);
+        if (v == tid) return true;
+        if (v == 0) return false;
+    }
+    return true;
+}
+
+void remember_armed(DWORD tid) {
+    for (auto& slot : g_armed_tids) {
+        DWORD v = slot.load(std::memory_order_acquire);
+        if (v == tid) return;
+        if (v == 0) {
+            DWORD expected = 0;
+            if (slot.compare_exchange_strong(expected, tid, std::memory_order_acq_rel,
+                                             std::memory_order_acquire) ||
+                expected == tid) {
+                return;
+            }
+        }
+    }
+}
+
+// Drop remembered TIDs that no longer exist so the fixed table cannot fill up
+// and a recycled TID is never skipped as already armed.
+void prune_armed(const std::vector<DWORD>& live) {
+    for (auto& slot : g_armed_tids) {
+        DWORD v = slot.load(std::memory_order_acquire);
+        if (v != 0 && std::find(live.begin(), live.end(), v) == live.end()) {
+            slot.store(0, std::memory_order_release);
+        }
+    }
+}
+
+bool arm_thread_dr(DWORD tid, uint64_t target) {
+    if (!tid || !target) return false;
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
-    if (!h) return;
+    if (!h) return false;
+    bool armed = false;
     if (SuspendThread(h) != static_cast<DWORD>(-1)) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (GetThreadContext(h, &ctx) && ctx.Dr0 == 0) {
-            ctx.Dr0 = target;
-            ctx.Dr7 = (ctx.Dr7 & ~0xD0001ULL) | 0xD0001ULL; // L0, write, 8 bytes
-            SetThreadContext(h, &ctx);
+        if (GetThreadContext(h, &ctx)) {
+            if (ctx.Dr0 == 0) {
+                ctx.Dr0 = target;
+                ctx.Dr7 = (ctx.Dr7 & ~0xD0001ULL) | 0xD0001ULL; // L0, write, 8 bytes
+                armed = SetThreadContext(h, &ctx) != FALSE;
+            } else {
+                // Hyperion already installed its own watchpoint on this thread.
+                armed = true;
+            }
         }
         ResumeThread(h);
     }
     CloseHandle(h);
+    return armed;
 }
 
-DWORD WINAPI dr_arming_loop(LPVOID param) {
-    const size_t slot = (reinterpret_cast<uintptr_t>(param) & 1u);
-    const DWORD self = GetCurrentThreadId();
-    g_dr_arming_tids[slot].store(self, std::memory_order_release);
+void sweep_client_threads(bool skip_self) {
+    std::lock_guard<std::mutex> lock(g_dr_sweep_mu);
+    g_dr_last_sweep.store(GetTickCount64(), std::memory_order_release);
+    const DWORD self = skip_self ? GetCurrentThreadId() : 0;
     const DWORD pid = GetCurrentProcessId();
-    for (;;) {
-        const DWORD peer = g_dr_arming_tids[slot ^ 1u].load(std::memory_order_acquire);
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            THREADENTRY32 te{};
-            te.dwSize = sizeof(te);
-            if (Thread32First(snap, &te)) {
-                do {
-                    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self &&
-                        (peer == 0 || te.th32ThreadID != peer)) {
-                        arm_thread_dr(te.th32ThreadID, g_dr_target);
-                    }
-                } while (Thread32Next(snap, &te));
-            }
-            CloseHandle(snap);
-        }
-        Sleep(50);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    std::vector<DWORD> live;
+    live.reserve(64);
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            const DWORD tid = te.th32ThreadID;
+            live.push_back(tid);
+            if (tid == self || already_armed(tid)) continue;
+            // Arm each thread once. Re-suspending every thread on a short
+            // cadence produced a constant suspend/resume pattern that is
+            // trivially visible to timing and thread monitors.
+            if (arm_thread_dr(tid, g_dr_target)) remember_armed(tid);
+        } while (Thread32Next(snap, &te));
     }
+    CloseHandle(snap);
+    if (!live.empty()) prune_armed(live);
 }
 
 } // namespace
@@ -3195,19 +3227,32 @@ void start_dr_arming() {
     static std::once_flag once;
     std::call_once(once, [] {
         g_dr_target = dr_watch_target();
-        // Two loops: each skips only its own TID, so they arm each other.
-        // A single loop would leave itself unarmed (a thread cannot suspend
-        // and recontext itself), and a one-shot arm races thread creation.
-        HANDLE threads[2]{};
-        for (size_t i = 0; i < 2; ++i) {
-            threads[i] = CreateThread(nullptr, 0, dr_arming_loop, reinterpret_cast<LPVOID>(i), 0, nullptr);
-        }
-        for (const HANDLE t : threads) {
-            if (!t) continue;
-            arm_thread_dr(GetThreadId(t), g_dr_target);
-            CloseHandle(t);
-        }
+        // Sweep once from the init thread; the violation watchdog picks up the
+        // remaining threads (including this one) and any created later. No
+        // dedicated arming threads exist, so there is no extra kernel-visible
+        // helper thread to find.
+        sweep_client_threads(true);
     });
+}
+
+void service_dr_arming() {
+    if (g_dr_target == 0) return;
+    const uint64_t now = GetTickCount64();
+    const uint64_t last = g_dr_last_sweep.load(std::memory_order_acquire);
+    if (last != 0 && now - last < DR_SWEEP_INTERVAL_MS) return;
+    sweep_client_threads(true);
+}
+
+bool query_committed_raw(const void* addr) {
+    if (!addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    auto fn = reinterpret_cast<NtQvmFn>(g_ntqvm.load(std::memory_order_acquire));
+    if (fn) {
+        SIZE_T ret = 0;
+        NTSTATUS st = fn(GetCurrentProcess(), const_cast<void*>(addr), 0, &mbi, sizeof(mbi), &ret);
+        return st >= 0 && mbi.State == MEM_COMMIT;
+    }
+    return VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT;
 }
 
 } // namespace probes

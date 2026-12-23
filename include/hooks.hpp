@@ -13,6 +13,9 @@ struct Sv {
 
 bool hook_in(uint8_t* base);
 void hook_out();
+// Allocates executable code inside the image's own .tramp pool (MEM_IMAGE,
+// RX after copy) so injected stubs never show up as private executable pages.
+void* alloc_image_code(const void* code, size_t len);
 
 // Test helpers
 uint32_t id_kind(const Sv* key);

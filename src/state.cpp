@@ -28,7 +28,7 @@ std::atomic<uint32_t> g_fail_code{0};
 std::atomic<size_t> g_dir_len{0};
 wchar_t g_dir[260]{};
 
-constexpr size_t MAX_HIDDEN_REGIONS = 16;
+constexpr size_t MAX_HIDDEN_REGIONS = 32;
 struct HiddenRegion {
     std::atomic<uintptr_t> base{0};
     std::atomic<size_t> size{0};
@@ -42,7 +42,7 @@ struct HiddenName {
 };
 HiddenName g_hidden_names[MAX_HIDDEN_NAMES]{};
 
-constexpr size_t MAX_HIDDEN_TIDS = 16;
+constexpr size_t MAX_HIDDEN_TIDS = 24;
 std::atomic<uint32_t> g_hidden_tids[MAX_HIDDEN_TIDS]{};
 
 const wchar_t* base_part_w(const wchar_t* s, size_t& out_len) {

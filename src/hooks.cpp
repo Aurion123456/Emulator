@@ -195,6 +195,10 @@ size_t WINAPI id_detour(void* object, const Sv* key, const Sv* value, uint8_t fl
 
 } // namespace
 
+void* alloc_image_code(const void* code, size_t len) {
+    return alloc_pool_code(static_cast<const uint8_t*>(code), len);
+}
+
 uint32_t id_kind(const Sv* key) {
     if (!key || !key->ptr || key->len == 0 || key->len > 64) return 0;
     if (sv_eq(key, "PostLoginUserID", 15) || sv_eq(key, "PreLoginUserID", 14)) return 2;

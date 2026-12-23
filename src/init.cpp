@@ -360,6 +360,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) {
 }
 
 DWORD WINAPI svc_report(LPVOID) {
+    state::add_hidden_tid(GetCurrentThreadId());
     Sleep(8000);
     uint32_t probe = 0, fails = 0;
     // No live self-test: firing deliberate service faults through the VEH at
@@ -394,8 +395,12 @@ DWORD WINAPI svc_report(LPVOID) {
 
 void spawn_svc_report() {
     if (!detlog::enabled()) return;
-    HANDLE t = CreateThread(nullptr, 0, svc_report, nullptr, 0, nullptr);
-    if (t) CloseHandle(t);
+    DWORD tid = 0;
+    HANDLE t = CreateThread(nullptr, 0, svc_report, nullptr, 0, &tid);
+    if (t) {
+        state::add_hidden_tid(tid);
+        CloseHandle(t);
+    }
 }
 
 bool ep_with_base(uint8_t* base) {
@@ -579,6 +584,7 @@ bool prep() {
     }
 
     probes::prepare_dr_watch();
+    detlog::trace("prep: dr watch target ready");
     if (config::stealth()) scrub_peb();
 
     uint8_t* base = state::base();
@@ -589,17 +595,22 @@ bool prep() {
             cb(base, DLL_THREAD_ATTACH, nullptr);
         }
     }
+    detlog::trace("prep: tls callbacks done");
 
     if (!image::png(base) || !image::lua(base) || !hooks::hook_in(base)) {
+        detlog::trace("prep: image/hook_in failed");
         g_prep_once.store(0, std::memory_order_release);
         return false;
     }
+    detlog::trace("prep: hook_in ok");
 
     if (!services::install()) {
+        detlog::trace("prep: services install failed");
         hooks::hook_out();
         g_prep_once.store(0, std::memory_order_release);
         return false;
     }
+    detlog::trace("prep: services ok; installing nt inline");
 
     detlog::trace(probes::install_nt_inline() ? "nt inline ok" : "nt inline skip");
     const size_t raw_stubs = probes::install_raw_syscall_guard(base);
@@ -609,13 +620,13 @@ bool prep() {
 
     if (config::stealth()) {
         hide_module(static_cast<HMODULE>(state::this_module()));
-        // Without this the list ends at the entry before us and everything that
-        // walks it stops there: the client would see fewer modules than it loads.
-        shim_module_list();
     }
 
     suppress_crash_dialog();
-    SetUnhandledExceptionFilter(crash_filter);
+    // In stealth the crash handler cannot write anything (detlog::fatal and
+    // status_file are both suppressed), so registering a UEH callback pointing
+    // into the hidden module would only add an inspectable process surface.
+    if (!config::stealth()) SetUnhandledExceptionFilter(crash_filter);
     spawn_svc_report();
     detlog::start_debug_console();
     violation::spawn();
@@ -623,8 +634,12 @@ bool prep() {
 
     if (config::load_module()) {
         detlog::set_module_status("pending", 0);
-        HANDLE t = CreateThread(nullptr, 0, lod, nullptr, 0, nullptr);
-        if (t) CloseHandle(t);
+        DWORD tid = 0;
+        HANDLE t = CreateThread(nullptr, 0, lod, nullptr, 0, &tid);
+        if (t) {
+            state::add_hidden_tid(tid);
+            CloseHandle(t);
+        }
     } else {
         detlog::set_module_status("disabled", 0);
     }

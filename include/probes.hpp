@@ -9,6 +9,12 @@ namespace probes {
 bool hook(const char* name, void* real, void** out);
 void prepare_dr_watch();
 void start_dr_arming();
+// Periodic reset of the stock DR watchpoint on newly created client threads;
+// driven by the existing violation watchdog so no extra helper thread exists.
+void service_dr_arming();
+// Queries the kernel for a region's state through the original NtQueryVirtualMemory
+// entry, bypassing hidden-region masking (for internal watchdog use only).
+bool query_committed_raw(const void* addr);
 bool nt_selftest(uint8_t* base);
 bool nt_install_check(void* gpa_ptr);
 bool install_nt_inline();

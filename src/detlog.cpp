@@ -314,6 +314,10 @@ bool enabled() {
     return config::debug_log();
 }
 
+bool active() {
+    return g_active.load(std::memory_order_acquire);
+}
+
 void det_init() {
     // In stealth mode diagnostics are memory-only: no boot.log, no detlog JSONL
     // and no named section. The in-memory ring still feeds the debug console.
