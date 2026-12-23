@@ -5,6 +5,7 @@
 #include "hwid.hpp"
 #include "image.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "state.hpp"
 #include "util.hpp"
 
@@ -2695,8 +2696,9 @@ bool nt_install_check(void* gpa_ptr) {
 }
 
 bool nt_selftest(uint8_t* base) {
-    if (!base || profile::GETPROC_RVA == 0) return false;
-    auto* slot = reinterpret_cast<void* const*>(base + profile::GETPROC_RVA);
+    const resolver::Layout L = resolver::layout();
+    if (!base || L.getproc_rva == 0) return false;
+    auto* slot = reinterpret_cast<void* const*>(base + L.getproc_rva);
     return nt_install_check(*slot);
 }
 

@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "image.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "state.hpp"
 #include "util.hpp"
 #include "win.hpp"
@@ -217,7 +218,9 @@ uint32_t id_kind(const Sv* key) {
 
 bool hook_in(uint8_t* base) {
     if (!base || !config::rand_id()) return true;
-    uint8_t* at = base + profile::IDENTITY_RVA;
+    const resolver::Layout L = resolver::layout();
+    if (L.identity_rva == 0) return false;
+    uint8_t* at = base + L.identity_rva;
     if (std::memcmp(at, ID_SIG, 16) != 0) return false;
     if (!tramp_make(at, ID_PROLOGUE, g_id_tramp)) {
         g_id_orig.store(nullptr, std::memory_order_release);

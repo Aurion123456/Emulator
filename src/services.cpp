@@ -1,6 +1,7 @@
 #include "services.hpp"
 #include "detlog.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "state.hpp"
 
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace {
 
 std::atomic<uint32_t> g_cov_mask{0};
 std::atomic<uint32_t> g_cov_hits{0};
-std::atomic<uint64_t> g_first_us[profile::RULE_COUNT]{};
+std::atomic<uint64_t> g_first_us[resolver::MAX_RULES]{};
 std::atomic<uint32_t> g_reported{0};
 
 std::atomic<uint32_t> g_probe_mask{0};
@@ -200,6 +201,7 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
     if (!pointers || !pointers->ExceptionRecord || !pointers->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    const resolver::Layout layout = resolver::layout();
     const EXCEPTION_RECORD* rec = pointers->ExceptionRecord;
     CONTEXT* cx = pointers->ContextRecord;
     if ((rec->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION || rec->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION) &&
@@ -243,8 +245,8 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
 
     uint64_t ret = read_u64(cx->Rsp);
     uint64_t base = reinterpret_cast<uintptr_t>(state::base());
-    uint64_t lo = base + profile::TEXT_RVA;
-    uint64_t hi = base + profile::TEXT_MAP;
+    uint64_t lo = base + layout.text_rva;
+    uint64_t hi = base + layout.text_map;
     if (ret < lo || ret + sizeof(FAULT_PROLOG) > hi) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -257,8 +259,9 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
     uint64_t phi = g_probe_hi.load(std::memory_order_acquire);
     bool probing = (plo != 0 && cx->Rsp >= plo && cx->Rsp < phi);
 
-    for (size_t i = 0; i < profile::RULE_COUNT; ++i) {
-        const auto& rule = profile::RULES[i];
+    const size_t rule_count = std::min<size_t>(layout.rule_count, resolver::MAX_RULES);
+    for (size_t i = 0; i < rule_count; ++i) {
+        const auto& rule = layout.rules[i];
         uint64_t fkey = static_cast<uint64_t>(static_cast<int64_t>(rule.fault));
         if (fault != fkey || ret_rva != rule.ret_rva) continue;
         if (rule.rcx_required && cx->Rcx != rule.rcx_match) continue;
@@ -354,7 +357,8 @@ bool hash(const uint8_t* input, size_t len, uint8_t out[32]) {
 }
 
 bool install() {
-    if constexpr (profile::RULE_COUNT > 32) return false;
+    const resolver::Layout layout = resolver::layout();
+    if (layout.rule_count == 0 || layout.rule_count > resolver::MAX_RULES) return false;
     if (state::veh()) return true;
     void* handle = AddVectoredExceptionHandler(1, veh_filter);
     if (!handle) return false;
@@ -377,27 +381,29 @@ void coverage(uint32_t& mask, uint32_t& hits) {
 
 void coverage_log(const char* tag) {
     if (!detlog::enabled()) return;
+    const resolver::Layout layout = resolver::layout();
+    const size_t rule_count = std::min<size_t>(layout.rule_count, resolver::MAX_RULES);
     uint32_t mask = 0, hits = 0;
     coverage(mask, hits);
     uint32_t probe = g_probe_mask.load(std::memory_order_acquire);
     int seen = __popcnt(mask);
     int probed = __popcnt(probe);
-    detlog::trace_fmt("%s: svc client=%d/%zu hits=%u mask=0x%08x", tag, seen, profile::RULE_COUNT, hits, mask);
-    detlog::trace_fmt("%s: svc self=%d/%zu mask=0x%08x", tag, probed, profile::RULE_COUNT, probe);
+    detlog::trace_fmt("%s: svc client=%d/%zu hits=%u mask=0x%08x", tag, seen, rule_count, hits, mask);
+    detlog::trace_fmt("%s: svc self=%d/%zu mask=0x%08x", tag, probed, rule_count, probe);
     uint32_t prev = g_reported.exchange(mask, std::memory_order_acq_rel);
     uint32_t fresh = mask & ~prev;
-    for (size_t i = 0; i < profile::RULE_COUNT; ++i) {
+    for (size_t i = 0; i < rule_count; ++i) {
         if (fresh & (1u << i)) {
-            detlog::trace_fmt("%s: svc new %zu %s at=%llums", tag, i, profile::service_name(profile::RULES[i].service),
+            detlog::trace_fmt("%s: svc new %zu %s at=%llums", tag, i, profile::service_name(layout.rules[i].service),
                               static_cast<unsigned long long>(g_first_us[i].load(std::memory_order_acquire) / 1000));
         }
     }
     if (std::strcmp(tag, "boot") == 0) {
-        for (size_t i = 0; i < profile::RULE_COUNT; ++i) {
+        for (size_t i = 0; i < rule_count; ++i) {
             if ((mask & (1u << i)) == 0) {
                 detlog::trace_fmt("%s: svc idle %zu %s fault=%d ret=0x%08X", tag, i,
-                                  profile::service_name(profile::RULES[i].service), profile::RULES[i].fault,
-                                  profile::RULES[i].ret_rva);
+                                  profile::service_name(layout.rules[i].service), layout.rules[i].fault,
+                                  layout.rules[i].ret_rva);
             }
         }
     }
@@ -427,8 +433,10 @@ void self_test(uint32_t& probe_mask, uint32_t& fails) {
     auto* len_slot = reinterpret_cast<uint32_t*>(region + PROBE_LEN);
     fails = 0;
 
-    for (size_t i = 0; i < profile::RULE_COUNT; ++i) {
-        const auto& rule = profile::RULES[i];
+    const resolver::Layout layout = resolver::layout();
+    const size_t rule_count = std::min<size_t>(layout.rule_count, resolver::MAX_RULES);
+    for (size_t i = 0; i < rule_count; ++i) {
+        const auto& rule = layout.rules[i];
         uint64_t ret = base + rule.ret_rva;
         const auto* tail = reinterpret_cast<const uint8_t*>(ret + 7);
         if (tail[0] != 0x48 || tail[1] != 0x83 || tail[2] != 0xC4 || tail[4] != 0xC3) {

@@ -8,6 +8,7 @@
 #include "image.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "services.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -404,9 +405,10 @@ void spawn_svc_report() {
 }
 
 bool ep_with_base(uint8_t* base) {
-    uint8_t* old_addr = base + profile::ORIGINAL_ENTRY;
+    const resolver::Layout L = resolver::layout();
+    uint8_t* old_addr = base + L.original_entry;
     uint8_t* site = old_addr - 4;
-    uint8_t* target = base + profile::RESTORED_ENTRY;
+    uint8_t* target = base + L.restored_entry;
 
     if (!util::jmp_rel(site, target, PAGE_EXECUTE_READ)) {
         detlog::trace_fmt("ep: jmp_rel fail site=%p target=%p err=%lu", site, target, GetLastError());
@@ -466,7 +468,8 @@ void hide_module(HMODULE module) {
 bool ep_a(const void* target) {
     uint8_t* base = state::base();
     if (!base || !target) return false;
-    uint8_t* at = base + profile::ORIGINAL_ENTRY;
+    const resolver::Layout L = resolver::layout();
+    uint8_t* at = base + L.original_entry;
     auto jmp = util::jmp_abs(target);
     return util::wr(at, jmp.data(), jmp.size(), PAGE_EXECUTE_READ) && util::cfg(at);
 }
@@ -522,12 +525,22 @@ bool init() {
     std::vector<uint8_t> payload_buf;
     if (!image::payload(payload_buf)) return fail("FAIL payload", 0xE004);
     detlog::trace("ok payload");
+    if (!resolver::resolve_payload(payload_buf.data(), payload_buf.size())) {
+        return fail("FAIL payload layout", 0xE004);
+    }
+    detlog::trace("ok payload layout");
     if (!image::restore(base, payload_buf.data(), payload_buf.size())) {
         return fail("FAIL restore", 0xE005);
     }
     detlog::trace("ok restore");
     payload_buf.clear();
     payload_buf.shrink_to_fit();
+
+    if (!resolver::resolve_runtime(base)) {
+        detlog::trace("resolver: runtime scan incomplete, using fallbacks");
+    } else {
+        detlog::trace("resolver: runtime scanned");
+    }
 
     if (!image::sec(base)) return fail("FAIL sec", 0xE006);
     detlog::trace("ok sec");
@@ -556,18 +569,22 @@ bool init() {
 
     uint64_t tok = 0;
     if (!image::token(tok)) return fail("FAIL token", 0xE00C);
-    if constexpr (profile::MUX_RVA != 0) {
-        if (config::mux_write()) {
-            if (!util::poke(base + profile::MUX_RVA, reinterpret_cast<const uint8_t*>(&tok), sizeof(tok))) {
+    {
+        const resolver::Layout L = resolver::layout();
+        if (L.mux_rva != 0 && config::mux_write()) {
+            if (!util::poke(base + L.mux_rva, reinterpret_cast<const uint8_t*>(&tok), sizeof(tok))) {
                 return fail("FAIL mux", 0xE011);
             }
             detlog::trace("ok mux");
         }
     }
 
-    auto* table = reinterpret_cast<PRUNTIME_FUNCTION>(base + profile::UNWIND_RVA);
-    if (!RtlAddFunctionTable(table, profile::UNWIND_COUNT, reinterpret_cast<DWORD64>(base))) {
-        return fail("FAIL unwind", 0xE00D);
+    {
+        const resolver::Layout L = resolver::layout();
+        auto* table = reinterpret_cast<PRUNTIME_FUNCTION>(base + L.unwind_rva);
+        if (!RtlAddFunctionTable(table, L.unwind_count, reinterpret_cast<DWORD64>(base))) {
+            return fail("FAIL unwind", 0xE00D);
+        }
     }
     if (!ep_a(reinterpret_cast<const void*>(&entry))) {
         return fail("FAIL ep_a", 0xE00E);
@@ -589,7 +606,8 @@ bool prep() {
 
     uint8_t* base = state::base();
     if (config::tls_enable()) {
-        for (uint32_t rva : profile::TLS_RVAS) {
+        const resolver::Layout L = resolver::layout();
+        for (uint32_t rva : L.tls_rvas) {
             if (rva == 0) continue;
             auto cb = reinterpret_cast<TlsCallback>(base + rva);
             cb(base, DLL_THREAD_ATTACH, nullptr);
@@ -671,7 +689,8 @@ DWORD WINAPI entry(LPVOID) {
     }
     detlog::trace("ok ep");
     uint8_t* base = state::base();
-    auto func = reinterpret_cast<ClientEntry>(base + profile::RESTORED_ENTRY);
+    const resolver::Layout L = resolver::layout();
+    auto func = reinterpret_cast<ClientEntry>(base + L.restored_entry);
     DWORD code = 0;
     __try {
         code = func();

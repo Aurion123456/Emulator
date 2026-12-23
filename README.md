@@ -77,12 +77,21 @@ The emulator exports `run` and loads the module as a hidden image. The module ne
 
 ### Client Bootstrap and Image Validation
 
-- Validates the host client PE headers, image size, original entry point, timestamp and `.text` section shape/head bytes against `include/profile.hpp`.
-- Decompresses the embedded `assets/payload.zst` payload (`RCDATA 101`) with the bundled zstd decoder.
-- Restores the client `.text` and unwind sections from the validated payload.
+- Validates the host client PE headers, image size, original entry point, timestamp and `.text` section shape against `include/profile.hpp`; `.text` head drift is logged instead of rejected.
+- Decompresses the embedded `assets/payload.zst` payload (`RCDATA 101`) with the bundled zstd decoder without a fixed output size.
+- Restores the client `.text` and unwind sections from the payload boundary derived from the live PE unwind metadata.
 - Applies the startup, TLS and entry-point patches required by the target build.
 - Applies the Luau guard watchdog and optional violation monitor hooks.
 - Exports `run` for compatibility with the client bootstrap path.
+
+### Adaptive Offsetless Resolver
+
+- Resolves image, payload, runtime and structure offsets at load time through `include/resolver.hpp` / `src/resolver.cpp`; static profile constants remain verified fallbacks.
+- Derives the payload split from the mapped PE headers and unwind section, then scans `.text` for unique PNG, Lua, identity, TLS, watermark and mux patterns and resolves their RIP-relative targets.
+- Decodes the service rule table (fault, return RVA, RCX match, expected RAX and service kind) directly from `.text`.
+- Locates `Heartbeat` and `TaskScheduler::Job: ` strings by cross-reference to the live TaskScheduler pointer.
+- Discovers the scheduler job vector, heartbeat job name/context offsets, decrypt-validated lua_State slots, `state_mode`, heartbeat timer/sequence fields and `.data` SSID GUID strings from live memory.
+- Publishes resolved layouts as atomic snapshots and retries structure/SSID discovery lazily from the violation watchdog.
 
 ### Module Loading and Trust
 

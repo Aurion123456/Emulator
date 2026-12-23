@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "state.hpp"
 #include "win.hpp"
 
@@ -15,36 +16,19 @@ namespace violation {
 
 namespace {
 
-// Violation reader logic and c1f9 offsets adapted from the TrulyyGold awesome
-// Violation Reader by @trulyy.gold (standalone reader in `vio/main.cpp`),
-// targeting c1f9d027352b4852 (0.751.0.7511602). profile::RAW_TASKSCHEDULER,
-// profile::JOB_START and the heartbeat-descriptor offsets are kept in sync by
-// the profiles.
-constexpr size_t JOB_END_DELTA = 8;
-constexpr size_t JOB_SCRIPT_CONTEXT = 0x1C0;
-constexpr size_t JOB_NAME = 0x18;
+// Violation reader logic adapted from the TrulyyGold awesome Violation Reader
+// by @trulyy.gold (standalone reader in `vio/main.cpp`). All client offsets
+// now come from resolver::structure(); the profile values are only the
+// verified fallback hints until live structural discovery replaces them.
 constexpr size_t JOB_STRIDE = 0x18;
 constexpr size_t JOB_SCAN = 64;
 constexpr size_t MAX_JOBS = 4096;
 
-constexpr size_t ARBITER_TO_DATAMODEL = 0x1F0;
-constexpr size_t CHILDREN = 0x70;
-constexpr size_t SCRIPT_CONTEXT_FROM_CHILD = 0x440;
-constexpr size_t STATE_MODE = 0x1738;
-constexpr size_t LUA_STATE_SLOTS[2] = {0x438, 0x758};
-constexpr size_t LUA_STATE_GLOBAL = 0x20;
-constexpr size_t GLOBAL_DET_FLAGS = 0x630;
 constexpr uint32_t GUARD_BITS = 0x7;
 constexpr uint32_t GUARD_SHIFT = 28;
 constexpr uint32_t GUARD_MASK = GUARD_BITS << GUARD_SHIFT;
 constexpr DWORD WATCH_ACTIVE_MS = 20; // 50 Hz while a ScriptContext is live
 constexpr DWORD WATCH_IDLE_MS = 250;  // slow poll while waiting for the first context
-
-constexpr size_t HB_LAST = 0x50;
-constexpr size_t HB_INTERVAL = 0xC8;
-constexpr size_t HB_CTX_SEQ = 0x1D0;
-constexpr uintptr_t SSID_STRING = 0x936CB78;
-constexpr uintptr_t SSID_STRING_ALT = 0x93B0178;
 
 std::atomic<uint32_t> g_fixes_applied{0};
 std::atomic<uint64_t> g_place_cache{UINT64_MAX};
@@ -113,13 +97,13 @@ struct StateSlot {
     uint32_t bits = 0;
 };
 
-StateSlot read_state_slot(uintptr_t slot_addr) {
+StateSlot read_state_slot(uintptr_t slot_addr, const resolver::Structure& cfg) {
     StateSlot s;
     if (!decrypt_state(slot_addr, s.lua_state)) return s;
     uint64_t global = 0;
-    if (!read_u64(s.lua_state + LUA_STATE_GLOBAL, global) || !is_ptr(global)) return s;
+    if (cfg.lua_global == 0 || !read_u64(s.lua_state + cfg.lua_global, global) || !is_ptr(global)) return s;
     uint32_t flags = 0;
-    if (!read_u32(static_cast<uintptr_t>(global) + GLOBAL_DET_FLAGS, flags)) return s;
+    if (!read_u32(static_cast<uintptr_t>(global) + cfg.global_det_flags, flags)) return s;
     s.ok = true;
     s.global = static_cast<uintptr_t>(global);
     s.flags = flags;
@@ -136,56 +120,61 @@ struct LuauProbe {
     uint32_t combined = 0;
 };
 
-bool probe_context(uintptr_t sc, LuauProbe& out) {
+bool probe_context(uintptr_t sc, const resolver::Structure& cfg, LuauProbe& out) {
     out = LuauProbe{};
-    if (!is_ptr(sc)) return false;
-    out.default_slot = read_state_slot(sc + LUA_STATE_SLOTS[0]);
+    if (!is_ptr(sc) || cfg.lua_slots[0] == 0) return false;
+    out.default_slot = read_state_slot(sc + cfg.lua_slots[0], cfg);
     if (!out.default_slot.ok) return false;
-    out.actor_slot = read_state_slot(sc + LUA_STATE_SLOTS[1]);
-    out.actor_ok = out.actor_slot.ok;
+    if (cfg.lua_slots[1] != 0) {
+        out.actor_slot = read_state_slot(sc + cfg.lua_slots[1], cfg);
+        out.actor_ok = out.actor_slot.ok;
+    }
     out.ok = true;
     out.script_context = sc;
     out.combined = out.actor_ok ? (out.default_slot.bits & out.actor_slot.bits) : out.default_slot.bits;
     return true;
 }
 
-uint32_t fix_state_mode(uintptr_t sc);
+uint32_t fix_state_mode(uintptr_t sc, const resolver::Structure& cfg);
 
 // Collect every distinct ScriptContext reachable from the job list so a place
 // change or a freshly created actor VM is patched on the next watchdog tick,
 // not only the lowest-guard context the reader would pick.
-void collect_contexts(const std::vector<uintptr_t>& jobs, std::vector<LuauProbe>& out) {
+void collect_contexts(const std::vector<uintptr_t>& jobs, const resolver::Structure& cfg,
+                      std::vector<LuauProbe>& out) {
     out.clear();
+    if (cfg.job_script_context == 0) return;
     std::vector<uintptr_t> candidates;
     candidates.reserve(jobs.size());
     for (uintptr_t job : jobs) {
         if (!is_ptr(job)) continue;
         uint64_t sc = 0;
-        if (!read_u64(job + JOB_SCRIPT_CONTEXT, sc) || !is_ptr(sc)) continue;
+        if (!read_u64(job + cfg.job_script_context, sc) || !is_ptr(sc)) continue;
         const uintptr_t ctx = static_cast<uintptr_t>(sc);
         if (std::find(candidates.begin(), candidates.end(), ctx) == candidates.end()) candidates.push_back(ctx);
     }
     out.reserve(candidates.size());
     for (uintptr_t ctx : candidates) {
         LuauProbe cand;
-        if (probe_context(ctx, cand)) {
+        if (probe_context(ctx, cfg, cand)) {
             out.push_back(cand);
         } else {
             // Even when the lua slot is momentarily unreadable, repair a bad
             // state word so the next probe can pick the context up.
-            fix_state_mode(ctx);
+            fix_state_mode(ctx, cfg);
         }
     }
 }
 
-bool read_jobs(uintptr_t base, std::vector<uintptr_t>& jobs) {
+bool read_jobs(uintptr_t base, const resolver::Layout& layout, const resolver::Structure& cfg,
+               std::vector<uintptr_t>& jobs) {
     jobs.clear();
-    if constexpr (profile::RAW_TASKSCHEDULER == 0) return false;
+    if (layout.raw_taskscheduler == 0 || cfg.job_start == 0) return false;
     uint64_t ts = 0;
-    if (!read_u64(base + profile::RAW_TASKSCHEDULER, ts) || !is_ptr(ts)) return false;
+    if (!read_u64(base + layout.raw_taskscheduler, ts) || !is_ptr(ts)) return false;
     uint64_t begin = 0, end = 0;
-    if (!read_u64(static_cast<uintptr_t>(ts) + profile::JOB_START, begin)) return false;
-    if (!read_u64(static_cast<uintptr_t>(ts) + profile::JOB_START + JOB_END_DELTA, end)) return false;
+    if (!read_u64(static_cast<uintptr_t>(ts) + cfg.job_start, begin)) return false;
+    if (!read_u64(static_cast<uintptr_t>(ts) + cfg.job_start + cfg.job_end_delta, end)) return false;
     if (!is_ptr(begin) || !is_ptr(end) || end <= begin) return false;
     const uint64_t count = (end - begin) / sizeof(uintptr_t);
     if (count == 0 || count > MAX_JOBS) return false;
@@ -197,9 +186,9 @@ bool read_jobs(uintptr_t base, std::vector<uintptr_t>& jobs) {
     return true;
 }
 
-LuauProbe probe_luau(const std::vector<uintptr_t>& jobs) {
+LuauProbe probe_luau(const std::vector<uintptr_t>& jobs, const resolver::Structure& cfg) {
     std::vector<LuauProbe> contexts;
-    collect_contexts(jobs, contexts);
+    collect_contexts(jobs, cfg, contexts);
     LuauProbe best;
     for (const auto& cand : contexts) {
         if (!best.ok || cand.combined < best.combined) best = cand;
@@ -207,59 +196,64 @@ LuauProbe probe_luau(const std::vector<uintptr_t>& jobs) {
     return best;
 }
 
-uint32_t fix_state_mode(uintptr_t sc) {
+uint32_t fix_state_mode(uintptr_t sc, const resolver::Structure& cfg) {
+    if (cfg.state_mode == 0) return 0;
     uint32_t mode = 0;
-    if (!read_u32(sc + STATE_MODE, mode)) return 0;
-    if (mode >= 3 && mode <= 16 && write_u32(sc + STATE_MODE, 1)) {
+    if (!read_u32(sc + cfg.state_mode, mode)) return 0;
+    if (mode >= 3 && mode <= 16 && write_u32(sc + cfg.state_mode, 1)) {
         g_fixes_applied.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
     return mode;
 }
 
-void fix_slot(StateSlot& s) {
+void fix_slot(StateSlot& s, const resolver::Structure& cfg) {
     if (!s.ok) return;
     // Only the three guard bits change: every other flag including bit 31 and
     // any low-word flags stays exactly as observed on the live global state.
     const uint32_t wanted = (s.flags & ~GUARD_MASK) | GUARD_MASK;
     if (wanted == s.flags) return;
-    if (!write_u32(s.global + GLOBAL_DET_FLAGS, wanted)) return;
+    if (!write_u32(s.global + cfg.global_det_flags, wanted)) return;
     s.flags = wanted;
     s.bits = (wanted >> GUARD_SHIFT) & GUARD_BITS;
     g_fixes_applied.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool job_is_heartbeat(uintptr_t job) {
+bool job_is_heartbeat(uintptr_t job, const resolver::Structure& cfg) {
+    if (cfg.job_name == 0) return false;
     uint64_t p = 0;
-    if (read_u64(job + JOB_NAME, p) && is_ptr(p)) {
+    if (read_u64(job + cfg.job_name, p) && is_ptr(p)) {
         char buf[16]{};
         if (read_bytes(static_cast<uintptr_t>(p), buf, 15) && std::strncmp(buf, "Heartbeat", 9) == 0) return true;
     }
     char buf[16]{};
-    if (read_bytes(job + JOB_NAME, buf, 16) && std::strncmp(buf, "Heartbeat", 9) == 0) return true;
+    if (read_bytes(job + cfg.job_name, buf, 16) && std::strncmp(buf, "Heartbeat", 9) == 0) return true;
     return false;
 }
 
-void read_heartbeat(const std::vector<uintptr_t>& jobs, Snapshot& out) {
+void read_heartbeat(const std::vector<uintptr_t>& jobs, const resolver::Structure& cfg, Snapshot& out) {
     for (uintptr_t job : jobs) {
-        if (!is_ptr(job) || !job_is_heartbeat(job)) continue;
+        if (!is_ptr(job) || !job_is_heartbeat(job, cfg)) continue;
         out.hb_found = true;
         out.hb_job = job;
-        uint64_t ctx = 0;
-        if (read_u64(job + JOB_SCRIPT_CONTEXT, ctx) && is_ptr(ctx)) {
-            uint64_t seq = 0;
-            if (read_u64(static_cast<uintptr_t>(ctx) + HB_CTX_SEQ, seq) && static_cast<int64_t>(seq) > 0) {
-                out.hb_seq = static_cast<int64_t>(seq);
-                out.hb_seq_known = true;
+        if (cfg.job_script_context != 0) {
+            uint64_t ctx = 0;
+            if (read_u64(job + cfg.job_script_context, ctx) && is_ptr(ctx) && cfg.hb_ctx_seq != 0) {
+                uint64_t seq = 0;
+                if (read_u64(static_cast<uintptr_t>(ctx) + cfg.hb_ctx_seq, seq) && static_cast<int64_t>(seq) > 0) {
+                    out.hb_seq = static_cast<int64_t>(seq);
+                    out.hb_seq_known = true;
+                }
             }
         }
         double interval_s = 0.0;
-        if (read_f64(job + HB_INTERVAL, interval_s) && interval_s > 0.001 && interval_s < 1.0) {
+        if (cfg.hb_interval != 0 && read_f64(job + cfg.hb_interval, interval_s) && interval_s > 0.001 &&
+            interval_s < 1.0) {
             out.hb_int_ms = interval_s * 1000.0;
             out.hb_int_known = true;
         }
         double last_s = 0.0;
-        if (read_f64(job + HB_LAST, last_s) && last_s > 0.0 && last_s < 1e9) {
+        if (cfg.hb_last != 0 && read_f64(job + cfg.hb_last, last_s) && last_s > 0.0 && last_s < 1e9) {
             out.hb_last_s = last_s;
             out.hb_last_known = true;
         }
@@ -286,9 +280,9 @@ bool read_guid_std_string(uintptr_t addr, char (&out)[37]) {
     return true;
 }
 
-void read_ssid(uintptr_t base, char (&out)[37]) {
-    if (read_guid_std_string(base + SSID_STRING, out)) return;
-    read_guid_std_string(base + SSID_STRING_ALT, out);
+void read_ssid(uintptr_t base, const resolver::Structure& cfg, char (&out)[37]) {
+    if (cfg.ssid_string != 0 && read_guid_std_string(base + cfg.ssid_string, out)) return;
+    if (cfg.ssid_string_alt != 0) read_guid_std_string(base + cfg.ssid_string_alt, out);
 }
 
 uint64_t parse_place_id(const wchar_t* cmd) {
@@ -334,20 +328,22 @@ uint64_t parse_place_id(const wchar_t* cmd) {
     return 0;
 }
 
-bool plausible_script_context(uintptr_t ctx) {
+bool plausible_script_context(uintptr_t ctx, const resolver::Structure& cfg) {
+    if (cfg.state_mode == 0) return false;
     uint32_t mode = 0;
-    if (!read_u32(ctx + STATE_MODE, mode)) return false;
+    if (!read_u32(ctx + cfg.state_mode, mode)) return false;
     return mode <= 16;
 }
 
-bool scan_job_range(uint64_t begin, uint64_t end, uintptr_t& ctx_out) {
+bool scan_job_range(uint64_t begin, uint64_t end, const resolver::Structure& cfg, uintptr_t& ctx_out) {
+    if (cfg.job_script_context == 0) return false;
     if (begin == 0 || end <= begin || (end - begin) > JOB_STRIDE * JOB_SCAN) return false;
     for (uintptr_t at = static_cast<uintptr_t>(begin); at < static_cast<uintptr_t>(end); at += 8) {
         uint64_t job = 0;
         if (!read_u64(at, job)) continue;
         uint64_t ctx = 0;
-        if (read_u64(static_cast<uintptr_t>(job) + JOB_SCRIPT_CONTEXT, ctx) &&
-            plausible_script_context(static_cast<uintptr_t>(ctx))) {
+        if (read_u64(static_cast<uintptr_t>(job) + cfg.job_script_context, ctx) &&
+            plausible_script_context(static_cast<uintptr_t>(ctx), cfg)) {
             ctx_out = static_cast<uintptr_t>(ctx);
             return true;
         }
@@ -359,6 +355,37 @@ void publish(const Snapshot& s) {
     AcquireSRWLockExclusive(&g_snapshot_lock);
     g_snapshot = s;
     ReleaseSRWLockExclusive(&g_snapshot_lock);
+}
+
+void ensure_discovery(uintptr_t base) {
+    if (base == 0) return;
+    const resolver::Layout layout = resolver::layout();
+    if (!layout.pe_parsed) return;
+
+    const uint64_t now = GetTickCount64();
+    static std::atomic<uint64_t> last_struct_try{0};
+    static std::atomic<uint64_t> last_ssid_try{0};
+    static std::atomic<bool> ssid_done{false};
+
+    if (!resolver::structure().discovered && layout.raw_taskscheduler != 0) {
+        uint64_t prev = last_struct_try.load(std::memory_order_acquire);
+        if (prev == 0 || now - prev >= 1000) {
+            if (last_struct_try.compare_exchange_strong(prev, now, std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+                resolver::discover_structure(base);
+            }
+        }
+    }
+
+    if (!ssid_done.load(std::memory_order_acquire)) {
+        uint64_t prev = last_ssid_try.load(std::memory_order_acquire);
+        if (prev == 0 || now - prev >= 5000) {
+            if (last_ssid_try.compare_exchange_strong(prev, now, std::memory_order_acq_rel,
+                                                      std::memory_order_acquire)) {
+                if (resolver::discover_ssid(base)) ssid_done.store(true, std::memory_order_release);
+            }
+        }
+    }
 }
 
 bool tick() {
@@ -397,14 +424,17 @@ uint64_t cached_place_id() {
 bool refresh(uintptr_t base, Snapshot& out) {
     Snapshot next;
     if (base != 0) {
+        ensure_discovery(base);
+        const resolver::Layout layout = resolver::layout();
+        const resolver::Structure cfg = resolver::structure();
         std::vector<uintptr_t> jobs;
-        const bool jobs_ok = read_jobs(base, jobs);
-        if (jobs_ok) read_heartbeat(jobs, next);
-        read_ssid(base, next.ssid);
+        const bool jobs_ok = read_jobs(base, layout, cfg, jobs);
+        if (jobs_ok) read_heartbeat(jobs, cfg, next);
+        read_ssid(base, cfg, next.ssid);
         next.place_id = cached_place_id();
 
         std::vector<LuauProbe> contexts;
-        if (jobs_ok) collect_contexts(jobs, contexts);
+        if (jobs_ok) collect_contexts(jobs, cfg, contexts);
         next.active_contexts = static_cast<uint32_t>(contexts.size());
         if (!contexts.empty()) {
             size_t best = 0;
@@ -414,9 +444,9 @@ bool refresh(uintptr_t base, Snapshot& out) {
             uint32_t best_mode = 0;
             for (size_t i = 0; i < contexts.size(); ++i) {
                 LuauProbe& c = contexts[i];
-                const uint32_t mode = fix_state_mode(c.script_context);
-                fix_slot(c.default_slot);
-                fix_slot(c.actor_slot);
+                const uint32_t mode = fix_state_mode(c.script_context, cfg);
+                fix_slot(c.default_slot, cfg);
+                fix_slot(c.actor_slot, cfg);
                 c.combined = c.actor_ok ? (c.default_slot.bits & c.actor_slot.bits) : c.default_slot.bits;
                 if (i == best) best_mode = mode;
             }
@@ -445,27 +475,29 @@ bool refresh(uintptr_t base, Snapshot& out) {
 
 bool from_heartbeat_job(uintptr_t base, uintptr_t& ctx_out) {
     if (base == 0) return false;
+    const resolver::Layout layout = resolver::layout();
+    const resolver::Structure cfg = resolver::structure();
     std::vector<uintptr_t> jobs;
-    if (read_jobs(base, jobs)) {
-        const LuauProbe probe = probe_luau(jobs);
+    if (read_jobs(base, layout, cfg, jobs)) {
+        const LuauProbe probe = probe_luau(jobs, cfg);
         if (probe.ok) {
             ctx_out = probe.script_context;
             return true;
         }
     }
-    if constexpr (profile::RAW_TASKSCHEDULER != 0) {
+    if (layout.raw_taskscheduler != 0) {
         uint64_t v0 = 0, v1 = 0;
-        if (read_u64(base + profile::RAW_TASKSCHEDULER, v0) &&
-            read_u64(base + profile::RAW_TASKSCHEDULER + JOB_END_DELTA, v1) &&
-            scan_job_range(v0, v1, ctx_out)) {
+        if (read_u64(base + layout.raw_taskscheduler, v0) &&
+            read_u64(base + layout.raw_taskscheduler + cfg.job_end_delta, v1) &&
+            scan_job_range(v0, v1, cfg, ctx_out)) {
             return true;
         }
         uint64_t scheduler = v0;
-        if (scheduler != 0) {
+        if (scheduler != 0 && cfg.job_start != 0) {
             uint64_t begin = 0, end = 0;
-            if (read_u64(static_cast<uintptr_t>(scheduler) + profile::JOB_START, begin) &&
-                read_u64(static_cast<uintptr_t>(scheduler) + profile::JOB_START + JOB_END_DELTA, end) &&
-                scan_job_range(begin, end, ctx_out)) {
+            if (read_u64(static_cast<uintptr_t>(scheduler) + cfg.job_start, begin) &&
+                read_u64(static_cast<uintptr_t>(scheduler) + cfg.job_start + cfg.job_end_delta, end) &&
+                scan_job_range(begin, end, cfg, ctx_out)) {
                 return true;
             }
         }
@@ -474,21 +506,27 @@ bool from_heartbeat_job(uintptr_t base, uintptr_t& ctx_out) {
 }
 
 bool from_arbiter(uintptr_t base, uintptr_t& ctx_out) {
+    const resolver::Layout layout = resolver::layout();
+    const resolver::Structure cfg = resolver::structure();
+    if (layout.raw_taskscheduler == 0 || cfg.arbiter_to_datamodel == 0 || cfg.children == 0 ||
+        cfg.script_context_from_child == 0) {
+        return false;
+    }
     uint64_t arbiter = 0;
-    if (!read_u64(base + profile::RAW_TASKSCHEDULER, arbiter)) return false;
+    if (!read_u64(base + layout.raw_taskscheduler, arbiter)) return false;
     uint64_t native = 0;
-    if (!read_u64(static_cast<uintptr_t>(arbiter) + ARBITER_TO_DATAMODEL, native)) return false;
-    uintptr_t instance = static_cast<uintptr_t>(native) + ARBITER_TO_DATAMODEL;
+    if (!read_u64(static_cast<uintptr_t>(arbiter) + cfg.arbiter_to_datamodel, native)) return false;
+    uintptr_t instance = static_cast<uintptr_t>(native) + cfg.arbiter_to_datamodel;
     uint64_t children_root = 0;
-    if (!read_u64(instance + CHILDREN, children_root) &&
-        !read_u64(static_cast<uintptr_t>(native) + CHILDREN, children_root)) {
+    if (!read_u64(instance + cfg.children, children_root) &&
+        !read_u64(static_cast<uintptr_t>(native) + cfg.children, children_root)) {
         return false;
     }
     uint64_t first_child = 0;
     if (!read_u64(static_cast<uintptr_t>(children_root), first_child)) return false;
     uint64_t ctx = 0;
-    if (!read_u64(static_cast<uintptr_t>(first_child) + SCRIPT_CONTEXT_FROM_CHILD, ctx)) return false;
-    if (!plausible_script_context(static_cast<uintptr_t>(ctx))) return false;
+    if (!read_u64(static_cast<uintptr_t>(first_child) + cfg.script_context_from_child, ctx)) return false;
+    if (!plausible_script_context(static_cast<uintptr_t>(ctx), cfg)) return false;
     ctx_out = static_cast<uintptr_t>(ctx);
     return true;
 }

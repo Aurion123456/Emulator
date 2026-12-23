@@ -8,6 +8,7 @@
 #include "module_trust.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "services.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -626,7 +627,7 @@ void test_violation() {
     *reinterpret_cast<uint64_t*>(job_extra + 0x1C0) = ctx2;
     std::memcpy(reinterpret_cast<void*>(job_hb + 0x18), "Heartbeat", 9);
     *reinterpret_cast<uint64_t*>(ctx_hb + 0x1D0) = 108608;
-    *reinterpret_cast<double*>(job_hb + 0xC8) = 0.0166;
+    *reinterpret_cast<double*>(job_hb + 0xB8) = 0.05;
     *reinterpret_cast<double*>(job_hb + 0x50) = 1816.3;
 
     auto encrypt_slot = [](uintptr_t slot, uintptr_t lua_state) {
@@ -675,7 +676,7 @@ void test_violation() {
     CHECK(*reinterpret_cast<uint32_t*>(ctx2 + 0x1738) == 1u);
     CHECK(s.hb_found && s.hb_job == job_hb);
     CHECK(s.hb_seq_known && s.hb_seq == 108608);
-    CHECK(s.hb_int_known && s.hb_int_ms > 16.5 && s.hb_int_ms < 16.7);
+    CHECK(s.hb_int_known && s.hb_int_ms > 49.9 && s.hb_int_ms < 50.1);
     CHECK(s.hb_last_known && s.hb_last_s > 1816.2 && s.hb_last_s < 1816.4);
     CHECK(std::strcmp(s.ssid, kGuid) == 0);
 
@@ -720,6 +721,220 @@ void test_init_scan() {
     uint64_t cur = reinterpret_cast<uintptr_t>(arr);
     uint32_t hits = init::scan(cur, cur + sizeof(arr), 0xAABB, 0xCCDD);
     CHECK(hits == 2 && arr[1] == 0xCCDD && arr[3] == 0xCCDD);
+    ++g_pass;
+}
+
+void test_resolver() {
+    resolver::reset_all();
+    {
+        const resolver::Layout d = resolver::layout();
+        CHECK(!d.pe_parsed && !d.payload_resolved && !d.sites_discovered && !d.runtime_resolved);
+        CHECK(d.text_rva == profile::TEXT_RVA && d.text_vsize == profile::TEXT_VSIZE);
+        CHECK(d.text_map == profile::TEXT_MAP && d.text_pad == profile::TEXT_PAD);
+        CHECK(d.unwind_rva == profile::UNWIND_RVA && d.unwind_count == profile::UNWIND_COUNT);
+        CHECK(d.rule_count == profile::RULE_COUNT);
+        for (size_t i = 0; i < d.rule_count; ++i) {
+            CHECK(d.rules[i].fault == profile::RULES[i].fault);
+            CHECK(d.rules[i].ret_rva == profile::RULES[i].ret_rva);
+            CHECK(d.rules[i].rcx_match == profile::RULES[i].rcx_match);
+            CHECK(d.rules[i].rcx_required == profile::RULES[i].rcx_required);
+            CHECK(d.rules[i].ok_rax == profile::RULES[i].ok_rax);
+            CHECK(d.rules[i].service == profile::RULES[i].service);
+        }
+        const resolver::Structure s = resolver::structure();
+        CHECK(!s.discovered && s.ssid_string == 0x936CB78u && s.ssid_string_alt == 0x93B0178u);
+    }
+
+    HANDLE f = CreateFileW(L"assets\\payload.zst", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    LARGE_INTEGER sz{};
+    CHECK(GetFileSizeEx(f, &sz) && sz.QuadPart > 0);
+    std::vector<uint8_t> comp(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    CHECK(ReadFile(f, comp.data(), static_cast<DWORD>(comp.size()), &got, nullptr) && got == comp.size());
+    CloseHandle(f);
+
+    std::vector<uint8_t> payload;
+    CHECK(zstd::decompress(comp.data(), comp.size(), payload, 0));
+    CHECK(payload.size() == profile::PAYLOAD_SIZE);
+
+    CHECK(resolver::resolve_payload(payload.data(), payload.size()));
+    const resolver::Layout L = resolver::layout();
+    CHECK(L.payload_resolved && L.sites_discovered && !L.pe_parsed);
+    CHECK(L.text_rva == profile::TEXT_RVA && L.text_vsize == profile::TEXT_VSIZE);
+    CHECK(L.text_map == profile::TEXT_MAP && L.text_pad == profile::TEXT_PAD);
+    CHECK(L.unwind_count == profile::UNWIND_COUNT && L.payload_size == profile::PAYLOAD_SIZE);
+    CHECK(L.png_rva == profile::PNG_RVA);
+    CHECK(L.lua_rva == profile::LUA_RVA);
+    CHECK(L.identity_rva == profile::IDENTITY_RVA);
+    CHECK(L.watermark_entry == profile::WATERMARK_ENTRY);
+    CHECK(L.restored_entry == profile::RESTORED_ENTRY);
+    CHECK(L.mux_rva == profile::MUX_RVA);
+    CHECK(L.rule_count == profile::RULE_COUNT);
+    for (size_t i = 0; i < L.rule_count; ++i) {
+        CHECK(L.rules[i].fault == profile::RULES[i].fault);
+        CHECK(L.rules[i].ret_rva == profile::RULES[i].ret_rva);
+        CHECK(L.rules[i].rcx_match == profile::RULES[i].rcx_match);
+        CHECK(L.rules[i].rcx_required == profile::RULES[i].rcx_required);
+        CHECK(L.rules[i].ok_rax == profile::RULES[i].ok_rax);
+        CHECK(L.rules[i].service == profile::RULES[i].service);
+    }
+    for (size_t i = 0; i < resolver::TLS_SLOTS; ++i) CHECK(L.tls_rvas[i] == profile::TLS_RVAS[i]);
+
+    resolver::reset_all();
+    const resolver::Layout back = resolver::layout();
+    CHECK(!back.payload_resolved && back.png_rva == profile::PNG_RVA && back.rule_count == profile::RULE_COUNT);
+    ++g_pass;
+}
+
+void test_resolver_runtime() {
+    auto* img = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(img != nullptr);
+    std::memset(img, 0, 0x10000);
+
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(img);
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(img + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.NumberOfSections = 3;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->FileHeader.TimeDateStamp = 0x55667788u;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.SizeOfImage = 0x10000;
+    nt->OptionalHeader.AddressOfEntryPoint = 0x1300;
+
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    std::memcpy(sec[0].Name, ".text", 6);
+    sec[0].VirtualAddress = 0x1000;
+    sec[0].Misc.VirtualSize = 0x1000;
+    sec[0].Characteristics = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    std::memcpy(sec[1].Name, ".rdata", 7);
+    sec[1].VirtualAddress = 0x2000;
+    sec[1].Misc.VirtualSize = 0x1000;
+    std::memcpy(sec[2].Name, ".data", 6);
+    sec[2].VirtualAddress = 0x3000;
+    sec[2].Misc.VirtualSize = 0x1000;
+
+    resolver::reset_all();
+    const char* why = nullptr;
+    CHECK(resolver::boot(img, why));
+    const resolver::Layout B = resolver::layout();
+    CHECK(B.pe_parsed && B.image_size == 0x10000 && B.original_entry == 0x1300);
+    CHECK(B.image_timestamp == 0x55667788u);
+    CHECK(B.text_rva == 0x1000 && B.text_vsize == 0x1000);
+    CHECK(B.data_rva == 0x3000 && B.data_size == 0x1000);
+    CHECK(B.unwind_count == 0);
+
+    const char kTaskStr[] = "TaskScheduler::Job: ";
+    std::memcpy(img + 0x2100, kTaskStr, sizeof(kTaskStr));
+    const uint8_t kHbNeedle[] = {'H', 'e', 'a', 'r', 't', 'b', 'e', 'a', 't', 0,   0,   0,   0,
+                                 0,   0,   0,   'F', 'r', 'a', 'm', 'e', 'N', 'u', 'm', 'b', 'e', 'r'};
+    std::memcpy(img + 0x2200, kHbNeedle, sizeof(kHbNeedle));
+
+    img[0x12FE] = 0xCC;
+    img[0x12FF] = 0xCC;
+    img[0x1300] = 0xC3;
+    img[0x1310] = 0x48;
+    img[0x1311] = 0x8D;
+    img[0x1312] = 0x15;
+    int32_t str_disp = 0x2100 - 0x1317;
+    std::memcpy(img + 0x1313, &str_disp, 4);
+
+    img[0x13F9] = 0x48;
+    img[0x13FA] = 0x8B;
+    img[0x13FB] = 0x0D;
+    int32_t slot_disp = 0x4000 - 0x1400;
+    std::memcpy(img + 0x13FC, &slot_disp, 4);
+    img[0x1400] = 0xE8;
+    int32_t fn_disp = 0x1300 - 0x1405;
+    std::memcpy(img + 0x1401, &fn_disp, 4);
+
+    resolver::reset_structure();
+    CHECK(resolver::resolve_runtime(img));
+    const resolver::Layout R = resolver::layout();
+    CHECK(R.runtime_resolved && R.heartbeat_name == 0x2200);
+    CHECK(R.raw_taskscheduler == 0x4000);
+    CHECK(R.restored_entry == profile::RESTORED_ENTRY);
+
+    auto* obj = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(obj != nullptr);
+    std::memset(obj, 0, 0x20000);
+    const uintptr_t ob = reinterpret_cast<uintptr_t>(obj);
+    *reinterpret_cast<uint64_t*>(img + 0x4000) = ob + 0x1000;
+
+    uintptr_t ts = ob + 0x1000;
+    uintptr_t jobs_arr = ob + 0x2000;
+    uintptr_t job_fake = ob + 0xC000;
+    uintptr_t job_hb = ob + 0x3000;
+    uintptr_t job_real = ob + 0x4000;
+    uintptr_t ctx_hb = ob + 0x5000;
+    uintptr_t ctx = ob + 0x6000;
+    uintptr_t lua_def = ob + 0x8000;
+    uintptr_t lua_act = ob + 0xA000;
+    uintptr_t glob_def = ob + 0x9000;
+    uintptr_t glob_act = ob + 0xB000;
+
+    // Deliberately moved scheduler layout: vector at +0x110, jobs at +0x20
+    // name, +0x1D8 context pointer; ctx slots moved to +0x448/+0x768.
+    *reinterpret_cast<uint64_t*>(ts + 0x110) = jobs_arr;
+    *reinterpret_cast<uint64_t*>(ts + 0x118) = jobs_arr + 24;
+    // Decoy job whose embedded task string starts with "Heartbeat" but is not
+    // the NUL-terminated heartbeat job name.
+    std::memcpy(reinterpret_cast<void*>(job_fake + 0x20), "HeartbeatHeapLua", 17);
+    *reinterpret_cast<uint64_t*>(jobs_arr) = job_fake;
+    *reinterpret_cast<uint64_t*>(jobs_arr + 8) = job_hb;
+    *reinterpret_cast<uint64_t*>(jobs_arr + 16) = job_real;
+
+    std::memcpy(reinterpret_cast<void*>(job_hb + 0x20), "Heartbeat", 9);
+    *reinterpret_cast<double*>(job_hb + 0x60) = 123.4;
+    *reinterpret_cast<double*>(job_hb + 0xD8) = 0.016137;
+    *reinterpret_cast<uint64_t*>(job_hb + 0x1D8) = ctx_hb;
+    *reinterpret_cast<uint64_t*>(ctx_hb + 0x1D0) = 0xFFFFFFFFFFULL;
+    *reinterpret_cast<uint64_t*>(ctx_hb + 0x1E0) = 77;
+    *reinterpret_cast<uint64_t*>(job_real + 0x1D8) = ctx;
+
+    auto encrypt_slot = [](uintptr_t slot, uintptr_t lua_state) {
+        const uint32_t key = static_cast<uint32_t>(slot);
+        const uint64_t raw = (static_cast<uint64_t>(static_cast<uint32_t>(lua_state >> 32) ^ key) << 32) |
+                             static_cast<uint32_t>(lua_state) ^ key;
+        *reinterpret_cast<uint64_t*>(slot) = raw;
+    };
+    encrypt_slot(ctx + 0x448, lua_def);
+    encrypt_slot(ctx + 0x768, lua_act);
+    *reinterpret_cast<uint64_t*>(lua_def + 0x20) = glob_def;
+    *reinterpret_cast<uint64_t*>(lua_act + 0x20) = glob_act;
+    *reinterpret_cast<uint32_t*>(glob_def + 0x630) = 0x50000000u;
+    *reinterpret_cast<uint32_t*>(glob_act + 0x630) = 0x30000000u;
+    *reinterpret_cast<uint32_t*>(ctx + 0x1740) = 1;
+    *reinterpret_cast<uint32_t*>(ctx + 0x1738) = 0;
+
+    CHECK(resolver::discover_structure(reinterpret_cast<uintptr_t>(img)));
+    const resolver::Structure S = resolver::structure();
+    CHECK(S.discovered);
+    CHECK(S.job_start == 0x110);
+    CHECK(S.job_name == 0x20);
+    CHECK(S.job_script_context == 0x1D8);
+    CHECK(S.lua_slots[0] == 0x448 && S.lua_slots[1] == 0x768);
+    CHECK(S.state_mode == 0x1740);
+    CHECK(S.hb_last == 0x60);
+    CHECK(S.hb_interval == 0xD8);
+    CHECK(S.hb_ctx_seq == 0x1E0);
+
+    const char kGuid[] = "4C896D31-AE53-4D68-B837-C51073F3A2C4";
+    std::memcpy(obj + 0x18000, kGuid, 36);
+    *reinterpret_cast<uint64_t*>(img + 0x3100) = ob + 0x18000;
+    *reinterpret_cast<uint64_t*>(img + 0x3110) = 36;
+    CHECK(resolver::discover_ssid(reinterpret_cast<uintptr_t>(img)));
+    const resolver::Structure S2 = resolver::structure();
+    CHECK(S2.ssid_string == 0x3100 && S2.ssid_string_alt == 0);
+
+    VirtualFree(obj, 0, MEM_RELEASE);
+    VirtualFree(img, 0, MEM_RELEASE);
+    resolver::reset_all();
     ++g_pass;
 }
 
@@ -826,6 +1041,8 @@ int main() {
     test_services();
     test_violation();
     test_init_scan();
+    test_resolver();
+    test_resolver_runtime();
     test_zstd_payload();
     test_crypto();
     test_module_trust();

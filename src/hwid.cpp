@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "detlog.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "state.hpp"
 #include "util.hpp"
 #include "win.hpp"
@@ -1936,8 +1937,9 @@ bool seed() {
 
 bool selftest(uint8_t* base) {
     if (!config::rand_hwid()) return true;
-    if (!base || profile::DEVICE_IO_RVA == 0) return false;
-    auto* slot = reinterpret_cast<const uintptr_t*>(base + profile::DEVICE_IO_RVA);
+    const resolver::Layout L = resolver::layout();
+    if (!base || L.device_io_rva == 0) return false;
+    auto* slot = reinterpret_cast<const uintptr_t*>(base + L.device_io_rva);
     uintptr_t val = *slot;
     uintptr_t want = reinterpret_cast<uintptr_t>(&hook_device_io);
     if (val == want) return true;

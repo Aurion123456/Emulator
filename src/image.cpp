@@ -3,6 +3,7 @@
 #include "detlog.hpp"
 #include "probes.hpp"
 #include "profile.hpp"
+#include "resolver.hpp"
 #include "state.hpp"
 #include "util.hpp"
 #include "win.hpp"
@@ -59,13 +60,19 @@ bool img_why(uint8_t* base, const char*& reason) {
         return false;
     }
 
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
-        reason = "dos header";
+    const char* boot_reason = nullptr;
+    if (!resolver::boot(base, boot_reason)) {
+        reason = boot_reason ? boot_reason : "pe parse";
         return false;
     }
-    auto* nt = win::nt_headers(base);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+    const resolver::Layout L = resolver::layout();
+    if (!L.pe_parsed) {
+        reason = "pe parse";
+        return false;
+    }
+
+    const auto* nt = win::nt_headers(base);
+    if (!nt || nt->Signature != IMAGE_NT_SIGNATURE) {
         reason = "nt signature";
         return false;
     }
@@ -73,15 +80,15 @@ bool img_why(uint8_t* base, const char*& reason) {
         reason = "pe32+ magic";
         return false;
     }
-    if (nt->OptionalHeader.SizeOfImage != profile::IMAGE_SIZE) {
+    if (nt->OptionalHeader.SizeOfImage != L.image_size) {
         reason = "size of image";
         return false;
     }
-    if (nt->OptionalHeader.AddressOfEntryPoint != profile::ORIGINAL_ENTRY) {
+    if (nt->OptionalHeader.AddressOfEntryPoint != L.original_entry) {
         reason = "entry point";
         return false;
     }
-    if (nt->FileHeader.TimeDateStamp != profile::IMAGE_TIMESTAMP) {
+    if (nt->FileHeader.TimeDateStamp != L.image_timestamp) {
         reason = "timestamp";
         return false;
     }
@@ -98,25 +105,22 @@ bool img_why(uint8_t* base, const char*& reason) {
         reason = ".text missing";
         return false;
     }
-    if (text->VirtualAddress != profile::TEXT_RVA || text->Misc.VirtualSize != profile::TEXT_VSIZE) {
+    if (text->VirtualAddress != L.text_rva || text->Misc.VirtualSize != L.text_vsize) {
         reason = ".text shape";
         return false;
     }
 
     uint8_t head[32]{};
-    if (!file_head(text->PointerToRawData, head)) {
-        reason = ".text head read";
-        return false;
-    }
-    if (std::memcmp(head, profile::TEXT_HEAD, 32) != 0) {
-        reason = ".text head";
-        return false;
+    if (file_head(text->PointerToRawData, head) && std::memcmp(head, profile::TEXT_HEAD, 32) != 0) {
+        // The payload resolver adapts to layout drift, so a shifted .text head
+        // is informational rather than a hard version gate.
+        detlog::trace("img: .text head differs from profile");
     }
     return true;
 }
 
 bool decode(const uint8_t* compressed, size_t len, std::vector<uint8_t>& out) {
-    return zstd::decompress(compressed, len, out, profile::PAYLOAD_SIZE);
+    return zstd::decompress(compressed, len, out, 0);
 }
 
 bool payload(std::vector<uint8_t>& out) {
@@ -134,18 +138,26 @@ bool payload(std::vector<uint8_t>& out) {
 }
 
 bool restore(uint8_t* base, const uint8_t* payload_data, size_t payload_len) {
-    if (!base || !payload_data || payload_len != profile::PAYLOAD_SIZE) return false;
+    if (!base || !payload_data || payload_len < 0x1000) return false;
+    if (!resolver::layout().payload_resolved) {
+        if (!resolver::resolve_payload(payload_data, payload_len)) return false;
+    }
+    const resolver::Layout L = resolver::layout();
+    if (!L.payload_resolved || payload_len != L.payload_size) return false;
+    if (L.unwind_count == 0 || static_cast<uint64_t>(L.text_map) + 8 > payload_len) return false;
     uint64_t count = 0;
-    std::memcpy(&count, payload_data + profile::TEXT_MAP, 8);
-    if (count != profile::PAYLOAD_COUNT) return false;
+    std::memcpy(&count, payload_data + L.text_map, 8);
+    if (count != L.unwind_count) return false;
 
     const uint8_t* text = payload_data;
-    const uint8_t* unwind = payload_data + profile::TEXT_MAP + 8;
-    size_t unwind_len = payload_len - (profile::TEXT_MAP + 8);
+    const uint8_t* unwind = payload_data + L.text_map + 8;
+    const size_t unwind_len = payload_len - (static_cast<size_t>(L.text_map) + 8);
+    if (unwind_len != static_cast<size_t>(L.unwind_count) * 12) return false;
 
-    return util::wr(base + profile::TEXT_RVA, text, profile::TEXT_VSIZE, PAGE_EXECUTE_READ) &&
-           (profile::TEXT_PAD == 0 || util::wr_zero(base + profile::TEXT_RVA + profile::TEXT_VSIZE, profile::TEXT_PAD, PAGE_EXECUTE_READ)) &&
-           util::wr(base + profile::UNWIND_RVA, unwind, unwind_len, PAGE_READONLY);
+    return util::wr(base + L.text_rva, text, L.text_vsize, PAGE_EXECUTE_READ) &&
+           (L.text_pad == 0 ||
+            util::wr_zero(base + L.text_rva + L.text_vsize, L.text_pad, PAGE_EXECUTE_READ)) &&
+           util::wr(base + L.unwind_rva, unwind, unwind_len, PAGE_READONLY);
 }
 
 bool sec(uint8_t* base) {
@@ -205,8 +217,9 @@ void* alloc_pad_code_unlocked(const void* code, size_t len) {
     if (!code || len == 0) return nullptr;
     size_t aligned = (len + 15u) & ~size_t(15u);
     uint8_t* base = state::base();
-    if (!base || g_pad_off + aligned > profile::TEXT_PAD) return nullptr;
-    uint8_t* stub = base + profile::TEXT_RVA + profile::TEXT_VSIZE + g_pad_off;
+    const resolver::Layout L = resolver::layout();
+    if (!base || g_pad_off + aligned > L.text_pad) return nullptr;
+    uint8_t* stub = base + L.text_rva + L.text_vsize + g_pad_off;
     if (!util::wr(stub, static_cast<const uint8_t*>(code), len, PAGE_EXECUTE_READ) || !util::cfg(stub)) {
         return nullptr;
     }
@@ -300,24 +313,26 @@ bool patch(uint8_t* at, const uint8_t* old_bytes, const uint8_t* new_bytes, size
 
 bool png(uint8_t* base) {
     if (!base) return false;
-    return patch(base + profile::PNG_RVA, profile::PNG_EXPECTED, profile::PNG_REPLACEMENT, 7);
+    const resolver::Layout L = resolver::layout();
+    if (L.png_rva == 0) return false;
+    return patch(base + L.png_rva, profile::PNG_EXPECTED, profile::PNG_REPLACEMENT, 7);
 }
 
 bool lua(uint8_t* base) {
     if (!base) return false;
-    return patch(base + profile::LUA_RVA, profile::LUA_EXPECTED, LUA_NEW, 10);
+    const resolver::Layout L = resolver::layout();
+    if (L.lua_rva == 0) return false;
+    return patch(base + L.lua_rva, profile::LUA_EXPECTED, LUA_NEW, 10);
 }
 
 bool proxy(uint8_t* base) {
     if (!base) return false;
-    if constexpr (profile::PROXY_RVA == 0) {
-        return true;
-    } else {
-        uint8_t* at = base + profile::PROXY_RVA;
-        if (*at > 1) return false;
-        uint8_t zero = 0;
-        return util::poke(at, &zero, 1);
-    }
+    const resolver::Layout L = resolver::layout();
+    if (L.proxy_rva == 0) return true;
+    uint8_t* at = base + L.proxy_rva;
+    if (*at > 1) return false;
+    uint8_t zero = 0;
+    return util::poke(at, &zero, 1);
 }
 
 bool token(uint64_t& out) {

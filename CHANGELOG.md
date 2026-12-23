@@ -6,6 +6,44 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### Adaptive Offsetless Resolver (2026-12-23)
+
+- **Runtime layout resolution**: added `resolver` (`include/resolver.hpp`,
+  `src/resolver.cpp`) as the single source of image, payload, runtime and
+  structure offsets. Callers read an atomically published `Layout` snapshot
+  instead of static profile constants.
+- **Payload layout derived from live PE**: `resolver::boot` parses the mapped
+  PE headers and sections, derives the payload split from the unwind section
+  (`.pdata` or the unnamed large section), verifies the stored unwind count at
+  the computed `TEXT_MAP`, and records original entry, timestamp, text shape
+  and data range. `zstd` decompression now runs unbounded and the restored
+  payload boundary is validated against the parsed PE instead of fixed sizes.
+- **AOB + xref site discovery**: `resolver::resolve_payload` scans the
+  decrypted `.text` for PNG/LUA/IDENTITY/TLS/watermark/mux signatures, follows
+  the watermark thunk's RIP-relative target to its restored entry, resolves the
+  mux call/import displacement, and decodes the service rule table (fault,
+  return RVA, RCX match, expected RAX, service kind). Verified profile values
+  remain as per-site fallbacks.
+- **Runtime string/xref resolution**: `resolver::resolve_runtime` locates the
+  `Heartbeat`/`TaskScheduler::Job: ` strings and follows code cross-references
+  to the live `TaskScheduler` pointer; `image::img_why` now logs `.text` head
+  drift instead of rejecting a moved build.
+- **Structural discovery**: `resolver::discover_structure` locates the job
+  vector containing the heartbeat job, derives job start/name offsets,
+  re-validates the ScriptContext field and decrypt-chain lua_State slots
+  (`lua_State +0x20 → global +0x630`), adapts `state_mode` with a localized
+  fallback, and verifies heartbeat last/interval/sequence offsets with
+  nearest-valid fallback and hint retention. `resolver::discover_ssid` scans
+  `.data` for 36-character GUID `std::string` layouts and caches the pair.
+  Heartbeat interval hint corrected to `+0xB8` (50 ms timer) and sequence
+  offset to `+0x1D0`.
+- **Integration + tests**: migrated `image`, `init`, `hooks`, `hwid`, `probes`,
+  `services`, and `violation` to resolved layout/structure with lazy retry in
+  the watchdog. Added `test_resolver` (real `payload.zst` decode, exact
+  recovered PNG/LUA/IDENTITY/watermark/mux/TLS/rules) and
+  `test_resolver_runtime` (synthetic PE + moved scheduler/ctx offsets + SSID),
+  for 16/16 green tests and 3 clean live client launches.
+
 ### Anti-Detection Audit Hardening (2026-12-23)
 
 - **Module-owned trampoline pool**: ntdll inline hooks and other injected stubs
