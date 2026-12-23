@@ -852,12 +852,64 @@ void test_resolver_runtime() {
     int32_t fn_disp = 0x1300 - 0x1405;
     std::memcpy(img + 0x1401, &fn_disp, 4);
 
+    // Proxy guard xref: mov byte ptr [rip+disp], r12b ; mov rsi,[rdx] ;
+    // lea ecx,[r12+50h]. Targets 0x3300.
+    {
+        static constexpr uint8_t kProxy[] = {0x44, 0x88, 0x25, 0, 0, 0, 0, 0x48,
+                                             0x8B, 0x32, 0x41, 0x8D, 0x4C, 0x24, 0x50};
+        std::memcpy(img + 0x1500, kProxy, sizeof(kProxy));
+        int32_t disp = 0x3300 - 0x1507;
+        std::memcpy(img + 0x1503, &disp, 4);
+    }
+
+    // Synthetic live PE import directory: 68 entries (>=64 threshold), with
+    // DeviceIoControl and GetProcAddress among them.
+    constexpr size_t kImports = 68;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0x2C00;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 40;
+    constexpr uint32_t kOft = 0x2300;
+    constexpr uint32_t kIat = 0x2530;
+    size_t name_cursor = 0x2760;
+    for (size_t i = 0; i < kImports; ++i) {
+        char sym[32]{};
+        if (i == 0) std::snprintf(sym, sizeof(sym), "DeviceIoControl");
+        else if (i == 1) std::snprintf(sym, sizeof(sym), "GetProcAddress");
+        else std::snprintf(sym, sizeof(sym), "F%02zu", i);
+        const uint32_t name_rva = static_cast<uint32_t>(name_cursor);
+        uint16_t hint = 0;
+        std::memcpy(img + name_cursor, &hint, 2);
+        std::memcpy(img + name_cursor + 2, sym, std::strlen(sym) + 1);
+        name_cursor += 2 + std::strlen(sym) + 1;
+        std::memcpy(img + kOft + i * 8, &name_rva, 8);
+        std::memcpy(img + kIat + i * 8, &name_rva, 8);
+    }
+    img[0x2A00] = 'm'; img[0x2A01] = 'o'; img[0x2A02] = 'd'; img[0x2A03] = '.'; img[0x2A04] = 'd'; img[0x2A05] = 'l';
+    img[0x2A06] = 'l';
+    auto* imp_desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(img + 0x2C00);
+    imp_desc->Name = 0x2A00;
+    imp_desc->OriginalFirstThunk = kOft;
+    imp_desc->FirstThunk = kIat;
+
+    std::memcpy(img + 0x2E00, profile::CHALLENGE, sizeof(profile::CHALLENGE));
+
     resolver::reset_structure();
     CHECK(resolver::resolve_runtime(img));
     const resolver::Layout R = resolver::layout();
     CHECK(R.runtime_resolved && R.heartbeat_name == 0x2200);
     CHECK(R.raw_taskscheduler == 0x4000);
     CHECK(R.restored_entry == profile::RESTORED_ENTRY);
+    CHECK(R.proxy_rva == 0x3300);
+    CHECK(!!(R.discovered_mask & resolver::src::PROXY));
+    CHECK(R.device_io_rva == kIat);
+    CHECK(R.getproc_rva == kIat + 8);
+    CHECK(!!(R.discovered_mask & resolver::src::IMPORTS));
+    resolver::ImportSite sites[resolver::MAX_IMPORT_SITES]{};
+    const size_t site_count = resolver::import_sites(sites, resolver::MAX_IMPORT_SITES);
+    CHECK(site_count == kImports);
+    CHECK(std::strcmp(sites[0].symbol, "DeviceIoControl") == 0 && sites[0].slot_rva == kIat);
+    CHECK(std::strcmp(sites[1].symbol, "GetProcAddress") == 0 && sites[1].slot_rva == kIat + 8);
+    CHECK(R.challenge_rva == 0x2E00);
+    CHECK(!!(R.discovered_mask & resolver::src::CHALLENGE));
 
     auto* obj = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -923,6 +975,37 @@ void test_resolver_runtime() {
     CHECK(S.hb_last == 0x60);
     CHECK(S.hb_interval == 0xD8);
     CHECK(S.hb_ctx_seq == 0x1E0);
+    CHECK(S.discovered_mask & resolver::src::S_JOB);
+    CHECK(S.discovered_mask & resolver::src::S_JOB_SC);
+    CHECK(S.discovered_mask & resolver::src::S_LUA_SLOTS);
+    CHECK(S.discovered_mask & resolver::src::S_STATE_MODE);
+    CHECK(S.discovered_mask & resolver::src::S_HB_LAST);
+    CHECK(S.discovered_mask & resolver::src::S_HB_INTERVAL);
+    CHECK(S.discovered_mask & resolver::src::S_HB_CTX_SEQ);
+
+    // Dynamic arbiter -> DataModel -> ScriptContext chain validation.
+    {
+        uintptr_t arbiter = ob + 0x12000;
+        uintptr_t native = ob + 0x14000;
+        uintptr_t root = ob + 0x16000;
+        uintptr_t first_child = ob + 0x1A000;
+        constexpr uint32_t kToDm = 0x1F0;
+        constexpr uint32_t kChildren = 0x70;
+        constexpr uint32_t kCtxFromChild = 0x440;
+        *reinterpret_cast<uint64_t*>(img + 0x4000) = arbiter;
+        *reinterpret_cast<uint64_t*>(arbiter + kToDm) = native;
+        *reinterpret_cast<uint64_t*>(native + kToDm + kChildren) = root;
+        *reinterpret_cast<uint64_t*>(root) = first_child;
+        *reinterpret_cast<uint64_t*>(first_child + kCtxFromChild) = ctx;
+        CHECK(resolver::resolve_arbiter(reinterpret_cast<uintptr_t>(img), ctx));
+        const resolver::Structure SA = resolver::structure();
+        CHECK(SA.arbiter_to_datamodel == kToDm && SA.children == kChildren &&
+              SA.script_context_from_child == kCtxFromChild);
+        CHECK(SA.discovered_mask & resolver::src::S_ARBITER);
+        uintptr_t arb_ctx = 0;
+        CHECK(violation::from_arbiter(reinterpret_cast<uintptr_t>(img), arb_ctx));
+        CHECK(arb_ctx == ctx);
+    }
 
     const char kGuid[] = "4C896D31-AE53-4D68-B837-C51073F3A2C4";
     std::memcpy(obj + 0x18000, kGuid, 36);
@@ -931,6 +1014,7 @@ void test_resolver_runtime() {
     CHECK(resolver::discover_ssid(reinterpret_cast<uintptr_t>(img)));
     const resolver::Structure S2 = resolver::structure();
     CHECK(S2.ssid_string == 0x3100 && S2.ssid_string_alt == 0);
+    CHECK(S2.discovered_mask & resolver::src::S_SSID);
 
     VirtualFree(obj, 0, MEM_RELEASE);
     VirtualFree(img, 0, MEM_RELEASE);

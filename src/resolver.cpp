@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -54,6 +55,11 @@ constexpr uint8_t kHeartbeatNeedle[] = {'H', 'e', 'a', 'r', 't', 'b', 'e', 'a', 
                                         0,   0,   0,   'F', 'r', 'a', 'm', 'e', 'N', 'u', 'm', 'b', 'e', 'r'};
 constexpr uint8_t kTaskJobNeedle[] = "TaskScheduler::Job: ";
 
+// Hyperion's proxy guard byte is cleared by one unique instruction sequence:
+//   mov byte ptr [rip+disp32], r12b ; mov rsi, [rdx] ; lea ecx, [r12+50h]
+constexpr uint8_t kProxyPat[] = {0x44, 0x88, 0x25, 0, 0, 0, 0, 0x48, 0x8B, 0x32, 0x41, 0x8D, 0x4C, 0x24, 0x50};
+constexpr uint8_t kProxyMask[] = {1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+
 Layout make_defaults() {
     Layout l;
     uint32_t dev = 0, gpa = 0;
@@ -75,6 +81,9 @@ Layout g_layout = make_defaults();
 SRWLOCK g_layout_lock = SRWLOCK_INIT;
 Structure g_structure;
 SRWLOCK g_structure_lock = SRWLOCK_INIT;
+ImportSite g_imports[MAX_IMPORT_SITES]{};
+size_t g_import_count = 0;
+SRWLOCK g_imports_lock = SRWLOCK_INIT;
 
 Layout layout_unlocked_copy() {
     AcquireSRWLockShared(&g_layout_lock);
@@ -399,6 +408,209 @@ int probe_job_heartbeat(uintptr_t job, uint32_t& name_off) {
     return 0;
 }
 
+bool read_cstr_rva(uint8_t* base, uint32_t rva, char* out, size_t cap) {
+    if (!base || !out || cap < 2 || rva == 0) return false;
+    const size_t got = mem_read_available(reinterpret_cast<uintptr_t>(base) + rva, out, cap - 1);
+    if (got == 0) return false;
+    for (size_t i = 0; i < got; ++i) {
+        if (out[i] == '\0') return i != 0;
+    }
+    out[cap - 1] = '\0';
+    return false;
+}
+
+bool discover_imports(uint8_t* base, Layout& L) {
+    if (!base) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    const IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return false;
+
+    std::vector<ImportSite> sites;
+    sites.reserve(1024);
+    const uintptr_t img = reinterpret_cast<uintptr_t>(base);
+    uint32_t last_slot = 0;
+    for (size_t di = 0; di < 512; ++di) {
+        IMAGE_IMPORT_DESCRIPTOR desc{};
+        if (!mem_read(img + dir.VirtualAddress + di * sizeof(desc), &desc, sizeof(desc))) break;
+        if (desc.Name == 0 && desc.FirstThunk == 0 && desc.OriginalFirstThunk == 0) break;
+        if (desc.Name == 0 || desc.FirstThunk == 0) continue;
+        char module[64]{};
+        if (!read_cstr_rva(base, desc.Name, module, sizeof(module))) continue;
+        const uint32_t thunk_rva = desc.OriginalFirstThunk ? desc.OriginalFirstThunk : desc.FirstThunk;
+        for (size_t idx = 0; idx < 4096 && sites.size() < MAX_IMPORT_SITES; ++idx) {
+            uint64_t val = 0;
+            if (!mem_read(img + thunk_rva + idx * 8, &val, sizeof(val))) break;
+            if (val == 0) break;
+            ImportSite site{};
+            std::memcpy(site.module, module, sizeof(site.module) - 1);
+            if ((val & IMAGE_ORDINAL_FLAG64) != 0) {
+                const uint64_t ord = val & 0xFFFF;
+                std::snprintf(site.symbol, sizeof(site.symbol), "#%llu", static_cast<unsigned long long>(ord));
+            } else {
+                const uint32_t name_rva = static_cast<uint32_t>(val & 0x7FFFFFFFULL);
+                if (name_rva == 0 || !read_cstr_rva(base, name_rva + 2, site.symbol, sizeof(site.symbol))) continue;
+            }
+            site.slot_rva = desc.FirstThunk + static_cast<uint32_t>(idx * 8);
+            if (site.slot_rva == last_slot) continue;
+            last_slot = site.slot_rva;
+            sites.push_back(site);
+        }
+    }
+    // A packed bootstrap import table can contain only a handful of loader
+    // entries. Replacing the full client manifest with that shorter table
+    // would leave most client IAT slots unwrapped, so require a table with
+    // real client scale before publishing it.
+    if (sites.size() < 64) return false;
+    bool has_device_io = false;
+    bool has_get_proc = false;
+    for (const auto& s : sites) {
+        if (std::strcmp(s.symbol, "DeviceIoControl") == 0) has_device_io = true;
+        if (std::strcmp(s.symbol, "GetProcAddress") == 0) has_get_proc = true;
+    }
+    if (!has_device_io || !has_get_proc) return false;
+    AcquireSRWLockExclusive(&g_imports_lock);
+    const size_t n = std::min(sites.size(), MAX_IMPORT_SITES);
+    for (size_t i = 0; i < n; ++i) g_imports[i] = sites[i];
+    g_import_count = n;
+    ReleaseSRWLockExclusive(&g_imports_lock);
+
+    L.discovered_mask |= src::IMPORTS;
+    for (const auto& s : sites) {
+        if (L.device_io_rva != profile::DEVICE_IO_RVA && L.getproc_rva != profile::GETPROC_RVA) break;
+        if (std::strcmp(s.symbol, "DeviceIoControl") == 0) L.device_io_rva = s.slot_rva;
+        if (std::strcmp(s.symbol, "GetProcAddress") == 0) L.getproc_rva = s.slot_rva;
+    }
+    return true;
+}
+
+uint32_t discover_proxy(const uint8_t* text, size_t len, uint32_t rva0, uint32_t image_size) {
+    if (!text || len < sizeof(kProxyPat) || image_size == 0) return 0;
+    size_t offs[2]{};
+    const size_t found = scan_pattern(text, len, kProxyPat, kProxyMask, sizeof(kProxyPat), offs, 2);
+    if (found != 1) return 0;
+    int32_t disp = 0;
+    std::memcpy(&disp, text + offs[0] + 3, 4);
+    const int64_t tgt = static_cast<int64_t>(rva0) + static_cast<int64_t>(offs[0]) + 7 + disp;
+    if (tgt < static_cast<int64_t>(rva0 + len) || tgt >= static_cast<int64_t>(image_size)) return 0;
+    return static_cast<uint32_t>(tgt);
+}
+
+bool discover_challenge(uint8_t* base, const Layout& L, uint32_t& out_rva) {
+    if (!base || !L.pe_parsed || L.image_size < 0x1000) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const IMAGE_SECTION_HEADER* sh = IMAGE_FIRST_SECTION(nt);
+    uint32_t first = 0;
+    size_t matches = 0;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sh) {
+        if ((sh->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+        const size_t len = sh->Misc.VirtualSize;
+        if (len < sizeof(profile::CHALLENGE)) continue;
+        const uint8_t* p = base + sh->VirtualAddress;
+        if (!range_readable(p, len)) continue;
+        size_t pos = 0;
+        while (pos + sizeof(profile::CHALLENGE) <= len) {
+            const uint8_t* h = static_cast<const uint8_t*>(
+                std::memchr(p + pos, profile::CHALLENGE[0], len - pos - sizeof(profile::CHALLENGE) + 1));
+            if (!h) break;
+            const size_t at = static_cast<size_t>(h - p);
+            if (std::memcmp(h, profile::CHALLENGE, sizeof(profile::CHALLENGE)) == 0) {
+                if (matches == 0) first = sh->VirtualAddress + static_cast<uint32_t>(at);
+                if (++matches >= 2) return false;
+            }
+            pos = at + 1;
+        }
+    }
+    if (matches != 1) return false;
+    out_rva = first;
+    return true;
+}
+
+bool arbiter_chain_matches(uintptr_t arbiter, uint32_t off, uint32_t children_off, uint32_t ctx_off, uintptr_t ctx,
+                           bool instance_path) {
+    uint64_t native = 0;
+    if (!mem_read_u64(arbiter + off, native) || !valid_ptr(native)) return false;
+    if (instance_path && native > UINTPTR_MAX - off) return false;
+    const uintptr_t base_ptr = static_cast<uintptr_t>(native) + (instance_path ? off : 0);
+    uint64_t root = 0;
+    if (!mem_read_u64(base_ptr + children_off, root) || !valid_ptr(root)) return false;
+    uint64_t first_child = 0;
+    if (!mem_read_u64(static_cast<uintptr_t>(root), first_child) || !valid_ptr(first_child)) return false;
+    uint64_t found_ctx = 0;
+    if (!mem_read_u64(static_cast<uintptr_t>(first_child) + ctx_off, found_ctx)) return false;
+    return found_ctx == ctx;
+}
+
+bool discover_arbiter(uintptr_t base, uintptr_t arbiter, uintptr_t ctx, Structure& s) {
+    if (!valid_ptr(arbiter) || !valid_ptr(ctx)) return false;
+    const Layout L = layout_unlocked_copy();
+    if (L.pe_parsed && arbiter >= base && arbiter < base + L.image_size) return false;
+
+    if (s.arbiter_to_datamodel != 0 && s.children != 0 && s.script_context_from_child != 0) {
+        if (arbiter_chain_matches(arbiter, s.arbiter_to_datamodel, s.children, s.script_context_from_child, ctx, true) ||
+            arbiter_chain_matches(arbiter, s.arbiter_to_datamodel, s.children, s.script_context_from_child, ctx,
+                                  false)) {
+            s.discovered_mask |= src::S_ARBITER;
+            return true;
+        }
+    }
+
+    uint8_t abuf[0x400];
+    const size_t agot = mem_read_available(arbiter, abuf, sizeof(abuf));
+    if (agot < 16) return false;
+    std::vector<uint32_t> offs;
+    offs.reserve(32);
+    for (size_t off = 8; off + 8 <= agot; off += 8) {
+        uint64_t p = 0;
+        std::memcpy(&p, abuf + off, 8);
+        if (!valid_ptr(p)) continue;
+        offs.push_back(static_cast<uint32_t>(off));
+    }
+
+    uint8_t cbuf[0x100];
+    uint8_t child[0x800];
+    for (uint32_t off : offs) {
+        uint64_t native = 0;
+        std::memcpy(&native, abuf + off, 8);
+        if (!valid_ptr(native)) continue;
+        for (int path = 0; path < 2; ++path) {
+            const uintptr_t bptr = static_cast<uintptr_t>(native) + (path == 0 ? off : 0);
+            const size_t cgot = mem_read_available(bptr, cbuf, sizeof(cbuf));
+            if (cgot < 16) continue;
+            for (size_t co = 8; co + 8 <= cgot; co += 8) {
+                uint64_t root = 0;
+                std::memcpy(&root, cbuf + co, 8);
+                if (!valid_ptr(root)) continue;
+                uint64_t first_child = 0;
+                if (!mem_read_u64(static_cast<uintptr_t>(root), first_child) || !valid_ptr(first_child)) continue;
+                const size_t fgot = mem_read_available(static_cast<uintptr_t>(first_child), child, sizeof(child));
+                uint32_t seen_off = 0;
+                size_t hits = 0;
+                for (size_t fo = 0; fo + 8 <= fgot; fo += 8) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, child + fo, 8);
+                    if (v == ctx) {
+                        seen_off = static_cast<uint32_t>(fo);
+                        ++hits;
+                    }
+                }
+                if (hits != 1) continue;
+                s.arbiter_to_datamodel = off;
+                s.children = static_cast<uint32_t>(co);
+                s.script_context_from_child = seen_off;
+                s.discovered_mask |= src::S_ARBITER;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 Layout layout() {
@@ -553,14 +765,22 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
         return find_unique_rva(text, scan_len, rva0, pat, mask, plen);
     };
 
+    L.discovered_mask &= ~src::PAYLOAD;
+    L.discovered_mask = (L.discovered_mask & ~(src::PNG | src::LUA | src::IDENTITY | src::TLS | src::WATERMARK |
+                                               src::MUX | src::RULES)) |
+                        (L.pe_parsed ? src::PAYLOAD : 0);
+
     uint32_t v = site(kPngPat, kPngMask, sizeof(kPngPat));
     L.png_rva = v ? v : profile::PNG_RVA;
+    if (v) L.discovered_mask |= src::PNG;
 
     v = site(kLuaPat, kLuaMask, sizeof(kLuaPat));
     L.lua_rva = v ? v : profile::LUA_RVA;
+    if (v) L.discovered_mask |= src::LUA;
 
     v = site(kIdPat, kIdMask, sizeof(kIdPat));
     L.identity_rva = v ? v : profile::IDENTITY_RVA;
+    if (v) L.discovered_mask |= src::IDENTITY;
 
     {
         const uint32_t hit0 = site(kTls0Pat, kTls0Mask, sizeof(kTls0Pat));
@@ -571,6 +791,7 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
         L.tls_rvas[1] = hit1 ? hit1 : profile::TLS_RVAS[1];
         L.tls_rvas[2] = hit2 ? hit2 : profile::TLS_RVAS[2];
         L.tls_rvas[3] = hit3 ? hit3 : profile::TLS_RVAS[3];
+        if (hit0 && hit1 && hit2 && hit3) L.discovered_mask |= src::TLS;
     }
 
     {
@@ -590,6 +811,7 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
         if (wm != 0 && restored != 0) {
             L.watermark_entry = wm;
             L.restored_entry = restored;
+            L.discovered_mask |= src::WATERMARK;
         } else {
             L.watermark_entry = profile::WATERMARK_ENTRY;
             L.restored_entry = profile::RESTORED_ENTRY;
@@ -609,12 +831,14 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
             }
         }
         L.mux_rva = mux_target ? mux_target : profile::MUX_RVA;
+        if (mux_target) L.discovered_mask |= src::MUX;
     }
 
     {
         const size_t rc = discover_rules(text, scan_len, rva0, L.rules, MAX_RULES);
         if (rc >= 2 && rc <= MAX_RULES) {
             L.rule_count = rc;
+            L.discovered_mask |= src::RULES;
         } else {
             const size_t fallback = std::min(profile::RULE_COUNT, MAX_RULES);
             for (size_t i = 0; i < fallback; ++i) L.rules[i] = profile::RULES[i];
@@ -625,16 +849,25 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
     L.sites_discovered = true;
     L.payload_resolved = true;
     publish_layout(L);
+    if (detlog::enabled() || detlog::active()) {
+        detlog::trace_fmt("resolver: payload src png=%d lua=%d id=%d tls=%d wm=%d mux=%d rules=%d",
+                          !!(L.discovered_mask & src::PNG), !!(L.discovered_mask & src::LUA),
+                          !!(L.discovered_mask & src::IDENTITY), !!(L.discovered_mask & src::TLS),
+                          !!(L.discovered_mask & src::WATERMARK), !!(L.discovered_mask & src::MUX),
+                          !!(L.discovered_mask & src::RULES));
+    }
     return true;
 }
 
 bool resolve_runtime(uint8_t* base) {
     if (!base) return false;
     Layout L = layout_unlocked_copy();
+    L.discovered_mask &= ~(src::HEARTBEAT_NAME | src::RAW_TS | src::IMPORTS | src::PROXY | src::CHALLENGE);
 
     uint32_t hb = 0;
     if (find_unique_in_sections(base, kHeartbeatNeedle, sizeof(kHeartbeatNeedle), hb, true)) {
         L.heartbeat_name = hb;
+        L.discovered_mask |= src::HEARTBEAT_NAME;
     }
 
     uint32_t raw_ts = 0;
@@ -727,9 +960,39 @@ bool resolve_runtime(uint8_t* base) {
         }
     }
 
-    if (raw_ts != 0) L.raw_taskscheduler = raw_ts;
+    if (raw_ts != 0) {
+        L.raw_taskscheduler = raw_ts;
+        L.discovered_mask |= src::RAW_TS;
+    }
+
+    if (range_readable(text, tlen)) {
+        const uint32_t proxy = discover_proxy(text, tlen, L.text_rva, L.image_size);
+        if (proxy != 0) {
+            L.proxy_rva = proxy;
+            L.discovered_mask |= src::PROXY;
+        }
+    }
+
+    if (discover_imports(base, L)) {
+        detlog::trace("resolver: imports discovered");
+    }
+
+    uint32_t challenge_rva = 0;
+    if (discover_challenge(base, L, challenge_rva)) {
+        L.challenge_rva = challenge_rva;
+        L.discovered_mask |= src::CHALLENGE;
+    } else {
+        L.challenge_rva = 0;
+    }
+
     L.runtime_resolved = true;
     publish_layout(L);
+    if (detlog::enabled() || detlog::active()) {
+        detlog::trace_fmt("resolver: runtime src hb_name=%d raw_ts=%d imports=%d proxy=%d challenge=%d",
+                          !!(L.discovered_mask & src::HEARTBEAT_NAME), !!(L.discovered_mask & src::RAW_TS),
+                          !!(L.discovered_mask & src::IMPORTS), !!(L.discovered_mask & src::PROXY),
+                          !!(L.discovered_mask & src::CHALLENGE));
+    }
     return true;
 }
 
@@ -783,6 +1046,7 @@ bool discover_structure(uintptr_t base) {
     Structure s = structure();
     s.job_start = best_off;
     s.job_name = best_name;
+    s.discovered_mask |= src::S_JOB;
     const uint32_t lua_global = s.lua_global;
     const uint32_t det_flags = s.global_det_flags;
 
@@ -811,8 +1075,13 @@ bool discover_structure(uintptr_t base) {
         if (cgot < 0x100) return false;
         a = 0;
         b = 0;
-        int found = 0;
-        constexpr size_t kSlotScan = 0x1000;
+        struct SlotCand {
+            uint32_t off;
+            uint32_t flags;
+        };
+        std::vector<SlotCand> cands;
+        cands.reserve(16);
+        constexpr size_t kSlotScan = 0x2000;
         const size_t slot_end = std::min<size_t>(cgot, kSlotScan);
         for (size_t off = 0; off + 8 <= slot_end; off += 8) {
             uint32_t lo = 0, hi = 0;
@@ -827,16 +1096,23 @@ bool discover_structure(uintptr_t base) {
             if (!mem_read_u64(static_cast<uintptr_t>(st + lua_global), g) || !valid_ptr(g)) continue;
             uint32_t flags = 0;
             if (!mem_read_u32(static_cast<uintptr_t>(g + det_flags), flags)) continue;
-            (void)flags;
-            if (found == 0) {
-                a = static_cast<uint32_t>(off);
-            } else if (found == 1) {
-                b = static_cast<uint32_t>(off);
-            }
-            ++found;
-            if (found >= 2) break;
+            cands.push_back({static_cast<uint32_t>(off), flags});
+            if (cands.size() >= 16) break;
         }
-        return found >= 2;
+        if (cands.size() < 2) return false;
+        // Guard bits live in the top nibble of the global flag word; prefer
+        // slots that carry them so a random decrypt-chain collision cannot
+        // outrank a live state slot.
+        auto score = [](uint32_t flags) -> int {
+            if (((flags >> 28) & 0x7u) != 0) return 2;
+            return flags != 0 ? 1 : 0;
+        };
+        std::stable_sort(cands.begin(), cands.end(), [&](const SlotCand& x, const SlotCand& y) {
+            return score(x.flags) > score(y.flags);
+        });
+        a = cands[0].off;
+        b = cands[1].off;
+        return true;
     };
     auto hb_field_is_pointer = [&](uint32_t field_off) -> bool {
         uint64_t p = 0;
@@ -895,6 +1171,7 @@ bool discover_structure(uintptr_t base) {
     s.job_script_context = hit.field_off;
     s.lua_slots[0] = hit.slot_a;
     s.lua_slots[1] = hit.slot_b;
+    s.discovered_mask |= src::S_JOB_SC | src::S_LUA_SLOTS;
 
     {
         const size_t cgot = mem_read_available(static_cast<uintptr_t>(hit.ctx), ctxbuf.data(), ctxbuf.size());
@@ -938,23 +1215,43 @@ bool discover_structure(uintptr_t base) {
         // Keep the verified hint when no localized replacement is found; a
         // transiently zero counter must not disable the repair path.
         s.state_mode = mode_ok ? mode_off : s.state_mode;
+        if (mode_ok) s.discovered_mask |= src::S_STATE_MODE;
     }
 
     if (hb_job != 0) {
         const size_t hgot =
             mem_read_available(static_cast<uintptr_t>(hb_job), jobbuf.data(), jobbuf.size());
+        // Sample the job twice. Heartbeat.interval is constant and
+        // Heartbeat.last advances; requiring both observations filters out
+        // unrelated doubles that merely share the value range.
+        std::vector<uint8_t> jobbuf2(jobbuf.size(), 0);
+        Sleep(60);
+        const size_t hgot2 =
+            mem_read_available(static_cast<uintptr_t>(hb_job), jobbuf2.data(), jobbuf2.size());
+        auto read_d = [](const std::vector<uint8_t>& b, size_t got, size_t off, double& out) -> bool {
+            if (off + 8 > got) return false;
+            std::memcpy(&out, b.data() + off, 8);
+            return std::isfinite(out);
+        };
         auto valid_last = [](double v) { return std::isfinite(v) && v > 0.0 && v < 1e9; };
         auto valid_interval = [](double v) { return std::isfinite(v) && v > 0.001 && v < 1.0; };
-        auto plausible_last = [](double v) { return std::isfinite(v) && v > 0.0 && v < 1e9; };
-        auto plausible_interval = [](double v) { return std::isfinite(v) && v > 0.001 && v < 1.0; };
+        auto plausible_last = valid_last;
+        auto plausible_interval = valid_interval;
         auto find_double = [&](uint32_t hint_off, bool want_last, uint32_t& out_off) -> bool {
             if (hint_off == 0 || hgot < 8) return false;
             uint32_t best_off = 0;
             uint64_t best_dist = UINT64_MAX;
             for (size_t off = 0; off + 8 <= hgot; off += 8) {
-                double v = 0.0;
-                std::memcpy(&v, jobbuf.data() + off, 8);
-                if (!(want_last ? valid_last(v) : valid_interval(v))) continue;
+                double a = 0.0;
+                if (!read_d(jobbuf, hgot, off, a)) continue;
+                if (!(want_last ? valid_last(a) : valid_interval(a))) continue;
+                double b = 0.0;
+                const bool have_b = read_d(jobbuf2, hgot2, off, b);
+                if (want_last) {
+                    if (!have_b || !valid_last(b) || b < a) continue;
+                } else if (have_b && (!valid_interval(b) || std::fabs(b - a) > 0.001)) {
+                    continue;
+                }
                 const uint64_t dist = static_cast<uint64_t>(off > hint_off ? off - hint_off : hint_off - off);
                 if (dist < best_dist) {
                     best_dist = dist;
@@ -968,17 +1265,41 @@ bool discover_structure(uintptr_t base) {
 
         double v = 0.0;
         const bool last_valid = s.hb_last != 0 && s.hb_last + 8 <= hgot &&
-                                (std::memcpy(&v, jobbuf.data() + s.hb_last, 8), plausible_last(v));
+                                read_d(jobbuf, hgot, s.hb_last, v) && plausible_last(v);
         if (!last_valid) {
             uint32_t found_off = 0;
-            if (find_double(s.hb_last, true, found_off)) s.hb_last = found_off;
+            if (find_double(s.hb_last, true, found_off)) {
+                s.hb_last = found_off;
+                s.discovered_mask |= src::S_HB_LAST;
+            }
+        } else {
+            // A validated hint is never displaced by a nearby double that
+            // merely happens to grow (frame-delta fields advance too). Use the
+            // second sample only to confirm heartbeat accumulation.
+            double v2 = 0.0;
+            if (read_d(jobbuf2, hgot2, s.hb_last, v2) && valid_last(v2)) {
+                if (v2 > v) s.discovered_mask |= src::S_HB_LAST;
+            } else {
+                s.discovered_mask |= src::S_HB_LAST;
+            }
         }
         double iv = 0.0;
         const bool interval_valid = s.hb_interval != 0 && s.hb_interval + 8 <= hgot &&
-                                    (std::memcpy(&iv, jobbuf.data() + s.hb_interval, 8), plausible_interval(iv));
+                                    read_d(jobbuf, hgot, s.hb_interval, iv) && plausible_interval(iv);
         if (!interval_valid) {
             uint32_t found_off = 0;
-            if (find_double(s.hb_interval, false, found_off)) s.hb_interval = found_off;
+            if (find_double(s.hb_interval, false, found_off)) {
+                s.hb_interval = found_off;
+                s.discovered_mask |= src::S_HB_INTERVAL;
+            }
+        } else {
+            double iv2 = 0.0;
+            if (read_d(jobbuf2, hgot2, s.hb_interval, iv2) && std::fabs(iv2 - iv) <= 0.001) {
+                s.discovered_mask |= src::S_HB_INTERVAL;
+            } else {
+                uint32_t found_off = 0;
+                if (find_double(s.hb_interval, false, found_off)) s.hb_interval = found_off;
+            }
         }
 
         uint64_t seq_ctx = 0, seq = 0;
@@ -1030,6 +1351,8 @@ bool discover_structure(uintptr_t base) {
         }
         if (!seq_ok) {
             detlog::trace_fmt("resolver: heartbeat sequence unverified, keeping hint 0x%X", s.hb_ctx_seq);
+        } else {
+            s.discovered_mask |= src::S_HB_CTX_SEQ;
         }
     }
 
@@ -1038,6 +1361,11 @@ bool discover_structure(uintptr_t base) {
     detlog::trace_fmt("resolver: struct job_start=0x%X job_name=0x%X job_sc=0x%X slots=0x%X/0x%X mode=0x%X",
                       s.job_start, s.job_name, s.job_script_context, s.lua_slots[0], s.lua_slots[1], s.state_mode);
     detlog::trace_fmt("resolver: struct hb last=0x%X interval=0x%X seq=0x%X", s.hb_last, s.hb_interval, s.hb_ctx_seq);
+    detlog::trace_fmt("resolver: struct src job=%d job_sc=%d slots=%d mode=%d hb_last=%d hb_iv=%d hb_seq=%d",
+                      !!(s.discovered_mask & src::S_JOB), !!(s.discovered_mask & src::S_JOB_SC),
+                      !!(s.discovered_mask & src::S_LUA_SLOTS), !!(s.discovered_mask & src::S_STATE_MODE),
+                      !!(s.discovered_mask & src::S_HB_LAST), !!(s.discovered_mask & src::S_HB_INTERVAL),
+                      !!(s.discovered_mask & src::S_HB_CTX_SEQ));
     return true;
 }
 
@@ -1120,9 +1448,33 @@ bool discover_ssid(uintptr_t base) {
     if (count == 0) return false;
     s.ssid_string = found[0];
     s.ssid_string_alt = count > 1 ? found[1] : 0;
+    s.discovered_mask |= src::S_SSID;
     set_structure(s);
     detlog::trace_fmt("resolver: ssid offsets 0x%X 0x%X", s.ssid_string, s.ssid_string_alt);
     return true;
+}
+
+bool resolve_arbiter(uintptr_t base, uintptr_t ctx) {
+    if (base == 0 || !valid_ptr(ctx)) return false;
+    const Layout L = layout_unlocked_copy();
+    if (L.raw_taskscheduler == 0) return false;
+    uint64_t arbiter = 0;
+    if (!mem_read_u64(base + L.raw_taskscheduler, arbiter) || !valid_ptr(arbiter)) return false;
+    Structure s = structure();
+    if (!discover_arbiter(base, arbiter, ctx, s)) return false;
+    set_structure(s);
+    detlog::trace_fmt("resolver: arbiter chain to_dm=0x%X children=0x%X ctx_from_child=0x%X",
+                      s.arbiter_to_datamodel, s.children, s.script_context_from_child);
+    return true;
+}
+
+size_t import_sites(ImportSite* out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    AcquireSRWLockShared(&g_imports_lock);
+    const size_t n = std::min(g_import_count, cap);
+    for (size_t i = 0; i < n; ++i) out[i] = g_imports[i];
+    ReleaseSRWLockShared(&g_imports_lock);
+    return n;
 }
 
 Structure structure() {
@@ -1148,6 +1500,9 @@ void reset_structure() {
 void reset_all() {
     publish_layout(make_defaults());
     reset_structure();
+    AcquireSRWLockExclusive(&g_imports_lock);
+    g_import_count = 0;
+    ReleaseSRWLockExclusive(&g_imports_lock);
 }
 
 } // namespace resolver

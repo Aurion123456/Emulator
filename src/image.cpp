@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace image {
 
@@ -257,35 +258,49 @@ bool imp(uint8_t* base) {
     HMODULE module = nullptr;
     bool skip = false;
 
-    for (size_t i = 0; i < profile::IMPORT_COUNT; ++i) {
-        const auto& it = profile::IMPORTS[i];
-        if (!last || std::strcmp(last, it.module) != 0) {
-            last = it.module;
-            module = GetModuleHandleA(it.module);
+    auto resolve_site = [&](const char* mod_name, const char* symbol, uint32_t slot_rva) -> bool {
+        if (!last || std::strcmp(last, mod_name) != 0) {
+            last = mod_name;
+            module = GetModuleHandleA(mod_name);
             if (!module) {
-                module = LoadLibraryExA(it.module, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                module = LoadLibraryExA(mod_name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             }
             if (!module) {
-                module = LoadLibraryA(it.module);
+                module = LoadLibraryA(mod_name);
             }
             skip = (module == nullptr);
         }
-        if (skip) continue;
+        if (skip) return true;
 
-        FARPROC addr = GetProcAddress(module, proc_name_for_symbol(it.symbol));
+        FARPROC addr = GetProcAddress(module, proc_name_for_symbol(symbol));
         if (!addr) {
             detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::Resolve, detlog::DetVerdict::Confirmed, 0,
-                        pack_mod(it.module), it.slot_rva, 0, 0);
-            detlog::fatal_fmt("FAIL imp resolve %s!%s", it.module, it.symbol);
+                        pack_mod(mod_name), slot_rva, 0, 0);
+            detlog::fatal_fmt("FAIL imp resolve %s!%s", mod_name, symbol);
             return false;
         }
         void* wrapped = reinterpret_cast<void*>(addr);
-        bool is_hooked = !is_iat_clean_symbol(it.symbol) &&
-                         probes::hook(it.symbol, reinterpret_cast<void*>(addr), &wrapped);
+        bool is_hooked = !is_iat_clean_symbol(symbol) && probes::hook(symbol, reinterpret_cast<void*>(addr), &wrapped);
         uintptr_t val = reinterpret_cast<uintptr_t>(is_hooked ? trampoline(wrapped) : wrapped);
-        if (!util::poke(base + it.slot_rva, reinterpret_cast<const uint8_t*>(&val), sizeof(val))) {
-            detlog::fatal_fmt("FAIL imp poke %s!%s rva=0x%X", it.module, it.symbol, it.slot_rva);
+        if (!util::poke(base + slot_rva, reinterpret_cast<const uint8_t*>(&val), sizeof(val))) {
+            detlog::fatal_fmt("FAIL imp poke %s!%s rva=0x%X", mod_name, symbol, slot_rva);
             return false;
+        }
+        return true;
+    };
+
+    std::vector<resolver::ImportSite> discovered(resolver::MAX_IMPORT_SITES);
+    const size_t discovered_count = resolver::import_sites(discovered.data(), discovered.size());
+    if (discovered_count != 0) {
+        for (size_t i = 0; i < discovered_count; ++i) {
+            const auto& it = discovered[i];
+            if (!resolve_site(it.module, it.symbol, it.slot_rva)) return false;
+        }
+        detlog::trace_fmt("imp: resolved %zu live import sites", discovered_count);
+    } else {
+        for (size_t i = 0; i < profile::IMPORT_COUNT; ++i) {
+            const auto& it = profile::IMPORTS[i];
+            if (!resolve_site(it.module, it.symbol, it.slot_rva)) return false;
         }
     }
     return !config::rand_hwid() || (state::firmware() != nullptr && state::adapters() != nullptr);

@@ -460,6 +460,17 @@ bool refresh(uintptr_t base, Snapshot& out) {
             next.default_vm_bits = top.default_slot.bits;
             next.roblox_vm_bits = top.actor_ok ? top.actor_slot.bits : top.default_slot.bits;
             next.ping_mask = top.actor_ok ? (top.default_slot.bits & top.actor_slot.bits) : top.default_slot.bits;
+            if (!(cfg.discovered_mask & resolver::src::S_ARBITER)) {
+                static std::atomic<uint64_t> last_arb_try{0};
+                const uint64_t now = GetTickCount64();
+                uint64_t prev = last_arb_try.load(std::memory_order_acquire);
+                if (prev == 0 || now - prev >= 5000) {
+                    if (last_arb_try.compare_exchange_strong(prev, now, std::memory_order_acq_rel,
+                                                              std::memory_order_acquire)) {
+                        resolver::resolve_arbiter(base, top.script_context);
+                    }
+                }
+            }
         } else {
             uintptr_t ctx = 0;
             if (from_heartbeat_job(base, ctx)) {
