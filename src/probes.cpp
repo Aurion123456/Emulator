@@ -431,6 +431,193 @@ uint8_t* alloc_relay_page_near(uintptr_t anchor, size_t size) {
     return nullptr;
 }
 
+bool executable_protect(DWORD protect) {
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD base_prot = protect & 0xFFu;
+    return base_prot == PAGE_EXECUTE || base_prot == PAGE_EXECUTE_READ ||
+           base_prot == PAGE_EXECUTE_READWRITE || base_prot == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool exec_range_complete(const uint8_t* start, size_t len) {
+    if (!start || len == 0) return false;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(start);
+    if (cur > UINTPTR_MAX - len) return false;
+    const uintptr_t end = cur + len;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        if (mbi.State != MEM_COMMIT || !executable_protect(mbi.Protect) || mbi.RegionSize == 0) return false;
+        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = region_base + mbi.RegionSize;
+        if (region_end <= cur) return false;
+        cur = region_end < end ? region_end : end;
+    }
+    return true;
+}
+
+bool write_code_bytes(uint8_t* dst, const uint8_t* src, size_t len) {
+    if (!dst || !src || len == 0) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(dst) & ~uintptr_t(0xFFF);
+    const uintptr_t last = reinterpret_cast<uintptr_t>(dst + len - 1) & ~uintptr_t(0xFFF);
+    if (last < start) return false;
+    const size_t span = static_cast<size_t>(last - start) + 0x1000;
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(start), span, PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(dst, src, len);
+    FlushInstructionCache(GetCurrentProcess(), dst, len);
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<void*>(start), span, old, &dummy);
+    return true;
+}
+
+bool locate_nt_text_cave(uint8_t* module_base, size_t need, uintptr_t& cave, size_t& avail) {
+    if (!module_base || need == 0) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew >= 0x1000) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module_base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    const WORD nsec = nt->FileHeader.NumberOfSections;
+    if (nsec == 0 || nsec > 96) return false;
+    const IMAGE_SECTION_HEADER* sh = IMAGE_FIRST_SECTION(nt);
+    const IMAGE_SECTION_HEADER* text = nullptr;
+    for (WORD i = 0; i < nsec; ++i, ++sh) {
+        if (win::section_name_eq(sh, ".text")) {
+            text = sh;
+            break;
+        }
+    }
+    if (!text || (text->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) return false;
+    const uint64_t va = text->VirtualAddress;
+    const uint64_t vs = text->Misc.VirtualSize;
+    const uint64_t raw = text->SizeOfRawData;
+    const uint64_t image_size = nt->OptionalHeader.SizeOfImage;
+    if (vs == 0 || raw <= vs || va >= image_size) return false;
+    const uint64_t end_off = std::min<uint64_t>(raw, image_size - va);
+    const uint64_t aligned_vs = (vs + 15ULL) & ~15ULL;
+    if (end_off <= aligned_vs || aligned_vs + need > end_off) return false;
+    uint8_t* slack = module_base + va + aligned_vs;
+    const size_t span = static_cast<size_t>(end_off - aligned_vs);
+    if (!exec_range_complete(slack, span)) return false;
+    for (size_t off = 0; off + need <= span; off += 16) {
+        bool all_zero = true;
+        for (size_t i = 0; i < need; ++i) {
+            if (slack[off + i] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
+            cave = reinterpret_cast<uintptr_t>(slack + off);
+            avail = span - off;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct RawRegionKey {
+    uintptr_t base = 0;
+    size_t size = 0;
+    DWORD protect = 0;
+};
+
+std::mutex g_raw_surv_mu;
+std::vector<RawRegionKey> g_raw_seen;
+bool g_raw_baselined = false;
+std::atomic<uint64_t> g_raw_last_tick{0};
+std::atomic<uint32_t> g_raw_scans{0};
+std::atomic<uint32_t> g_raw_regions{0};
+std::atomic<uint32_t> g_raw_found{0};
+std::atomic<uint32_t> g_raw_patched{0};
+std::atomic<uint32_t> g_raw_skipped{0};
+constexpr size_t RAW_SEEN_CAP = 4096;
+
+bool raw_region_known(const RawRegionKey& key) {
+    for (const auto& r : g_raw_seen) {
+        if (r.base == key.base && r.size == key.size && r.protect == key.protect) return true;
+    }
+    return false;
+}
+
+void raw_region_remember(const RawRegionKey& key) {
+    if (g_raw_seen.size() >= RAW_SEEN_CAP) {
+        g_raw_seen.erase(g_raw_seen.begin(), g_raw_seen.begin() + RAW_SEEN_CAP / 4);
+    }
+    g_raw_seen.push_back(key);
+}
+
+std::vector<RawRegionKey> enumerate_exec_regions() {
+    std::vector<RawRegionKey> out;
+    SYSTEM_INFO si{};
+    GetNativeSystemInfo(&si);
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t hi = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    uintptr_t cur = lo;
+    size_t guard = 0;
+    while (cur < hi && guard++ < 100000) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0) break;
+        const uintptr_t end = base + mbi.RegionSize;
+        if (end <= cur) break;
+        if (mbi.State == MEM_COMMIT && executable_protect(mbi.Protect)) {
+            out.push_back(RawRegionKey{base, static_cast<size_t>(mbi.RegionSize), mbi.Protect});
+        }
+        cur = end;
+    }
+    return out;
+}
+
+uint8_t* relay_for_ssn_snapshot(uint32_t ssn) {
+    const size_t count = std::min<size_t>(g_nt_ssn_count.load(std::memory_order_acquire), NT_SSN_CAP);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_nt_ssn[i].ssn == ssn) return g_nt_ssn[i].relay;
+    }
+    return nullptr;
+}
+
+void scan_exec_region(const RawRegionKey& key, uint32_t& found, uint32_t& patched, uint32_t& skipped) {
+    if (key.size < 11 || key.base > UINTPTR_MAX - key.size) return;
+    uint8_t* base = reinterpret_cast<uint8_t*>(key.base);
+    uint8_t* end = base + key.size;
+    const uint8_t* p = base;
+    while (static_cast<size_t>(end - p) >= 11) {
+        const uint8_t* hit = static_cast<const uint8_t*>(std::memchr(p, 0x4C, static_cast<size_t>(end - p) - 10));
+        if (!hit) break;
+        const uint32_t ssn = raw_stub_ssn_impl(hit, 11);
+        if (ssn != RAW_STUB_INVALID) {
+            ++found;
+            uint8_t* stub = const_cast<uint8_t*>(hit);
+            uint8_t* relay = relay_for_ssn_snapshot(ssn);
+            bool did_patch = false;
+            if (relay) {
+                const int64_t diff = static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
+                                     static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub + 5));
+                if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
+                    uint8_t patch[10];
+                    patch[0] = 0xE9;
+                    const int32_t rel = static_cast<int32_t>(diff);
+                    std::memcpy(patch + 1, &rel, sizeof(rel));
+                    std::memset(patch + 5, 0x90, 5);
+                    did_patch = write_code_bytes(stub, patch, sizeof(patch));
+                }
+            }
+            if (did_patch) {
+                ++patched;
+            } else {
+                ++skipped;
+            }
+            detlog::det(detlog::DetSource::Emulator, detlog::DetKind::RawSyscall, detlog::DetVerdict::Suspicious,
+                        EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(stub), ssn,
+                        reinterpret_cast<uintptr_t>(relay), did_patch ? 1 : 0);
+            p = hit + 11;
+            continue;
+        }
+        p = hit + 1;
+    }
+}
+
 constexpr ULONG PROCESS_DEBUG_PORT = 7;
 constexpr ULONG PROCESS_DEBUG_OBJECT_HANDLE = 30;
 constexpr ULONG PROCESS_DEBUG_FLAGS = 31;
@@ -2584,6 +2771,90 @@ uint32_t raw_stub_ssn(const uint8_t* bytes, size_t len) {
     return raw_stub_ssn_impl(bytes, len);
 }
 
+bool find_nt_text_cave(uint8_t* module_base, size_t need, uintptr_t& cave, size_t& avail) {
+    cave = 0;
+    avail = 0;
+    return locate_nt_text_cave(module_base, need, cave, avail);
+}
+
+size_t nt_patch_plan(uint8_t out[16], const uint8_t orig[16], uintptr_t stub_addr, uintptr_t wrap_addr,
+                     uintptr_t thunk_addr) {
+    if (!out || !orig || stub_addr == 0 || wrap_addr == 0) return 0;
+    std::memcpy(out, orig, 16);
+    if (thunk_addr != 0) {
+        const int64_t diff = static_cast<int64_t>(thunk_addr) -
+                             static_cast<int64_t>(stub_addr + 5);
+        if (diff >= -2147483647LL - 1 && diff <= 2147483647LL) {
+            out[0] = 0xE9;
+            const int32_t rel = static_cast<int32_t>(diff);
+            std::memcpy(out + 1, &rel, sizeof(rel));
+            return 5;
+        }
+    }
+    std::memset(out, 0x90, 16);
+    out[0] = 0xFF;
+    out[1] = 0x25;
+    std::memset(out + 2, 0, 4);
+    std::memcpy(out + 6, &wrap_addr, 8);
+    return 16;
+}
+
+size_t scan_raw_syscall_surveillance() {
+    std::lock_guard<std::mutex> lock(g_raw_surv_mu);
+    g_raw_scans.fetch_add(1, std::memory_order_relaxed);
+    const std::vector<RawRegionKey> current = enumerate_exec_regions();
+    if (!g_raw_baselined) {
+        g_raw_seen.clear();
+        for (const auto& r : current) raw_region_remember(r);
+        g_raw_baselined = true;
+        g_raw_regions.store(static_cast<uint32_t>(g_raw_seen.size()), std::memory_order_release);
+        return 0;
+    }
+    uint32_t found = 0, patched = 0, skipped = 0;
+    for (const auto& r : current) {
+        if (raw_region_known(r)) continue;
+        raw_region_remember(r);
+        scan_exec_region(r, found, patched, skipped);
+    }
+    g_raw_regions.store(static_cast<uint32_t>(g_raw_seen.size()), std::memory_order_release);
+    g_raw_found.fetch_add(found, std::memory_order_relaxed);
+    g_raw_patched.fetch_add(patched, std::memory_order_relaxed);
+    g_raw_skipped.fetch_add(skipped, std::memory_order_relaxed);
+    return found;
+}
+
+void service_raw_syscall_surveillance() {
+    const uint64_t now = GetTickCount64();
+    uint64_t prev = g_raw_last_tick.load(std::memory_order_acquire);
+    if (prev != 0 && now >= prev && (now - prev) < 1000) return;
+    if (!g_raw_last_tick.compare_exchange_strong(prev, now, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+    }
+    scan_raw_syscall_surveillance();
+}
+
+void reset_raw_syscall_surveillance() {
+    std::lock_guard<std::mutex> lock(g_raw_surv_mu);
+    g_raw_seen.clear();
+    g_raw_baselined = false;
+    g_raw_last_tick.store(0, std::memory_order_release);
+    g_raw_scans.store(0, std::memory_order_release);
+    g_raw_regions.store(0, std::memory_order_release);
+    g_raw_found.store(0, std::memory_order_release);
+    g_raw_patched.store(0, std::memory_order_release);
+    g_raw_skipped.store(0, std::memory_order_release);
+}
+
+RawSyscallStats raw_syscall_stats() {
+    RawSyscallStats s{};
+    s.scans = g_raw_scans.load(std::memory_order_acquire);
+    s.regions_seen = g_raw_regions.load(std::memory_order_acquire);
+    s.stubs_found = g_raw_found.load(std::memory_order_acquire);
+    s.stubs_patched = g_raw_patched.load(std::memory_order_acquire);
+    s.stubs_skipped = g_raw_skipped.load(std::memory_order_acquire);
+    return s;
+}
+
 bool dir_entry_layout_for(uint32_t cls, uint32_t& name_len_off, uint32_t& name_off) {
     ULONG len_off = 0;
     ULONG off = 0;
@@ -2691,27 +2962,60 @@ bool install_nt_inline() {
 
     // Phase 2: patch the ntdll prologues. The trampolines are already RX and
     // in place, so VirtualProtect calls routed through patched Nt* entries
-    // keep working in order.
+    // keep working in order. A 5-byte rel32 jump through a relay thunk in
+    // ntdll's own zero-filled .text slack is preferred over a 16-byte
+    // absolute patch; the smaller patch leaves the rest of the prologue
+    // byte-identical and touches 11 fewer bytes per export.
+    constexpr size_t CAVE_STRIDE = 16;
+    const size_t cave_need = count * CAVE_STRIDE;
+    uintptr_t cave_base = 0;
+    size_t cave_avail = 0;
+    bool cave_ready = count > 0 && cave_need <= 0x1000 &&
+                      locate_nt_text_cave(reinterpret_cast<uint8_t*>(nt), cave_need, cave_base, cave_avail) &&
+                      cave_avail >= cave_need;
+    if (cave_ready) {
+        uint8_t thunks[32 * CAVE_STRIDE]{};
+        if (count > 32) {
+            cave_ready = false;
+        } else {
+            std::memset(thunks, 0x90, sizeof(thunks));
+            for (size_t i = 0; i < count; ++i) {
+                uint8_t* thunk = thunks + i * CAVE_STRIDE;
+                thunk[0] = 0xFF;
+                thunk[1] = 0x25;
+                std::memset(thunk + 2, 0, 4);
+                const uint64_t wrap = reinterpret_cast<uint64_t>(installed[i].wrap);
+                std::memcpy(thunk + 6, &wrap, sizeof(wrap));
+            }
+            cave_ready = write_code_bytes(reinterpret_cast<uint8_t*>(cave_base), thunks, cave_need);
+        }
+    }
+
     size_t patched = 0;
+    size_t compact = 0;
+    size_t full = 0;
     for (size_t i = 0; i < count; ++i) {
         uint8_t* addr = installed[i].addr;
+        uint8_t patch[16]{};
+        const uintptr_t thunk = cave_ready ? (cave_base + i * CAVE_STRIDE) : 0;
+        const size_t patch_len = nt_patch_plan(patch, addr, reinterpret_cast<uintptr_t>(addr),
+                                               reinterpret_cast<uintptr_t>(installed[i].wrap), thunk);
+        if (patch_len == 0) continue;
         DWORD old = 0;
         if (!VirtualProtect(addr, 16, PAGE_EXECUTE_READWRITE, &old)) continue;
-        uint8_t jmp[16];
-        std::memset(jmp, 0x90, sizeof(jmp));
-        jmp[0] = 0xFF;
-        jmp[1] = 0x25;
-        jmp[2] = 0x00;
-        jmp[3] = 0x00;
-        jmp[4] = 0x00;
-        jmp[5] = 0x00;
-        uint64_t w = reinterpret_cast<uint64_t>(installed[i].wrap);
-        std::memcpy(jmp + 6, &w, 8);
-        std::memcpy(addr, jmp, sizeof(jmp));
+        std::memcpy(addr, patch, 16);
         FlushInstructionCache(GetCurrentProcess(), addr, 16);
         DWORD dummy = 0;
         VirtualProtect(addr, 16, old, &dummy);
         ++patched;
+        if (patch_len == 5) {
+            ++compact;
+        } else {
+            ++full;
+        }
+    }
+    if (detlog::enabled() || detlog::active()) {
+        detlog::trace_fmt("nt inline: compact=%zu full=%zu cave=%d", compact, full, cave_ready ? 1 : 0);
     }
     return patched != 0;
 }

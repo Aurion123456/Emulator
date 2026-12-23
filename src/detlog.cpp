@@ -745,6 +745,7 @@ void record_stat(DetSource source, DetKind kind, DetVerdict verdict, uintptr_t c
     case DetKind::ServiceUnknown:
     case DetKind::ChallengeFail:
     case DetKind::CallbackMiss:
+    case DetKind::RawSyscall:
         g_stats.svc_events.fetch_add(1, std::memory_order_relaxed);
         break;
     default:
@@ -1425,6 +1426,8 @@ const char* kind_name(DetKind kind) {
         return "IdentityCheck";
     case DetKind::ErrorLeak:
         return "ErrorLeak";
+    case DetKind::RawSyscall:
+        return "RawSyscall";
     default:
         return "None";
     }

@@ -6,6 +6,42 @@ All notable changes for **2026-12-22** and **2026-12-23** are documented here.
 
 Baseline client: `0.751.0.7511602` (`version-c1f9d027352b4852`).
 
+### Defense-in-Depth Hardening P0/P1/P2 (2026-12-23)
+
+- **Adaptive resolver source tracking (P0)**: `resolver::Layout::discovered_mask`
+  now records which fields came from the live image (`src::IMAGE`, `PAYLOAD`,
+  `PNG`, `LUA`, `IDENTITY`, `TLS`, `WATERMARK`, `MUX`, `RULES`,
+  `HEARTBEAT_NAME`, `RAW_TS`, `IMPORTS`, `PROXY`, `CHALLENGE`) instead of
+  keeping the profile fallback. `discover_imports` rejects bootstrap/small
+  tables and keeps the verified profile manifest when imports are absent.
+- **Image-owned native surfaces (P1)**: raw-syscall relays live in the image
+  `.tramp` pool when reachable, with a hidden nearby RX page fallback. Native
+  unwind/stack hooks and path-by-handle leak fixes were added, and the module
+  watcher runs continuously with executable-span hashing and WX detection.
+- **Compact ntdll prologue patch (P2)**: wrapped `Nt*` exports now use a 5-byte
+  `E9 rel32` jump to a 14-byte `FF 25` relay thunk written into validated
+  zero-filled executable `.text` slack, preserving the remaining prologue
+  bytes. When slack is unavailable or out of range the install falls back to the
+  16-byte absolute jump. The install logs `nt inline: compact=<n> full=<n>
+  cave=<0|1>`.
+- **Raw-syscall surveillance (P2)**: a baselined executable-region scanner runs
+  from the violation watchdog, throttled to 1 Hz, and scans newly appearing
+  executable pages for canonical direct-syscall stubs. Matching SSNs are
+  redirected through the existing relay when reachable, counted in
+  `RawSyscallStats`, and logged as `DetKind::RawSyscall`. Diagnostic-only
+  stubs are counted as skipped instead of patched.
+- **Robustness coverage (P2)**: tests expanded to 17 green cases covering
+  malformed/truncated PE boot and payload resolution, invalid zstd frames,
+  output-size limits, truncation, compact/full patch planning, `.text` cave
+  validation, and synthetic RX-page raw surveillance.
+- **Artifact integrity and release smoke (P2)**: `tools/validate.py` writes a
+  per-artifact SHA-256 manifest (`build/artifacts.sha256`, covering the DLL,
+  `emu.ini`, `payload.zst`, and `profile.hpp`) and validates PE/export shape.
+  `tools/release_smoke.py` re-verifies every manifest entry, DLL size/export,
+  embedded payload, and required INI sections. All build/update/retarget
+  workflows run validate and the smoke test and upload the manifest with the
+  release artifacts.
+
 ### Adaptive Offsetless Resolver (2026-12-23)
 
 - **Runtime layout resolution**: added `resolver` (`include/resolver.hpp`,

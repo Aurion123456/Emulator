@@ -7,6 +7,13 @@ namespace zstd {
 
 namespace {
 
+constexpr size_t K_MAX_OUTPUT = 512ull * 1024 * 1024;
+
+bool fits_output(const std::vector<uint8_t>& out, size_t add, size_t limit) {
+    if (out.size() > limit) return false;
+    return add <= limit - out.size();
+}
+
 // RFC 8878 §3.1.1.3.2.2 predefined FSE distribution tables
 constexpr int16_t kPredefLL[36] = {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,  1,  2,  2,
                                    2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1};
@@ -417,7 +424,7 @@ struct BlockContext {
 };
 
 bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t max_window,
-                             BlockContext& ctx) {
+                             BlockContext& ctx, size_t output_limit) {
     if (src_len == 0) return false;
     size_t pos = 0;
 
@@ -442,6 +449,7 @@ bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uin
                          (static_cast<uint32_t>(src[pos + 2]) << 12);
             pos += 3;
         }
+        if (!fits_output(out, regen_size, output_limit)) return false;
         if (lit_type == 0) {
             if (pos + regen_size > src_len) return false;
             literals.assign(src + pos, src + pos + regen_size);
@@ -477,6 +485,7 @@ bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uin
             comp_size = static_cast<uint32_t>((v >> 22) & 0x3FFFF);
             pos += 5;
         }
+        if (!fits_output(out, regen_size, output_limit)) return false;
         if (pos + comp_size > src_len) return false;
         const uint8_t* lit_data = src + pos;
         pos += comp_size;
@@ -534,6 +543,7 @@ bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uin
     }
 
     if (num_seq == 0) {
+        if (!fits_output(out, literals.size(), output_limit)) return false;
         out.insert(out.end(), literals.begin(), literals.end());
         return true;
     }
@@ -617,10 +627,12 @@ bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uin
 
         if (lit_pos + lit_len > literals.size()) return false;
         if (lit_len > 0) {
+            if (!fits_output(out, lit_len, output_limit)) return false;
             out.insert(out.end(), literals.data() + lit_pos, literals.data() + lit_pos + lit_len);
             lit_pos += lit_len;
         }
         if (offset == 0 || offset > out.size() || offset > max_window) return false;
+        if (!fits_output(out, match_len, output_limit)) return false;
         size_t m_src = out.size() - offset;
         if (offset >= match_len) {
             size_t m_dst = out.size();
@@ -656,6 +668,8 @@ bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uin
 
     if (!br.finished()) return false;
     if (lit_pos < literals.size()) {
+        const size_t tail = literals.size() - lit_pos;
+        if (!fits_output(out, tail, output_limit)) return false;
         out.insert(out.end(), literals.data() + lit_pos, literals.data() + literals.size());
     }
     return true;
@@ -665,6 +679,8 @@ bool decode_compressed_block(const uint8_t* src, size_t src_len, std::vector<uin
 
 bool decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t expected_size) {
     if (!src || src_len < 4) return false;
+    if (expected_size > K_MAX_OUTPUT) return false;
+    const size_t output_limit = expected_size > 0 ? expected_size : K_MAX_OUTPUT;
     out.clear();
     if (expected_size > 0) out.reserve(expected_size);
 
@@ -738,14 +754,17 @@ bool decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, s
 
             if (btype == 0) {
                 if (pos + bsize > src_len) return false;
+                if (!fits_output(out, bsize, output_limit)) return false;
                 out.insert(out.end(), src + pos, src + pos + bsize);
                 pos += bsize;
             } else if (btype == 1) {
                 if (pos >= src_len) return false;
+                if (!fits_output(out, bsize, output_limit)) return false;
                 out.insert(out.end(), bsize, src[pos++]);
             } else if (btype == 2) {
                 if (pos + bsize > src_len) return false;
-                if (!decode_compressed_block(src + pos, bsize, out, static_cast<size_t>(window_size), ctx)) {
+                if (!decode_compressed_block(src + pos, bsize, out, static_cast<size_t>(window_size), ctx,
+                                             output_limit)) {
                     return false;
                 }
                 pos += bsize;

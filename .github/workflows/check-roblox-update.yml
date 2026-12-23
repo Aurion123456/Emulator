@@ -207,6 +207,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/validate.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/release_smoke.py --manifest build/artifacts.sha256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Read Updated Build Version
         id: ver
@@ -226,6 +228,7 @@ jobs:
           name: RobloxPlayerBeta-${{ steps.ver.outputs.build }}
           path: |
             build/RobloxPlayerBeta.dll
+            build/artifacts.sha256
             emu.ini
 
       - name: Commit Updated Profile and Payload to Main

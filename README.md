@@ -92,6 +92,7 @@ The emulator exports `run` and loads the module as a hidden image. The module ne
 - Locates `Heartbeat` and `TaskScheduler::Job: ` strings by cross-reference to the live TaskScheduler pointer.
 - Discovers the scheduler job vector, heartbeat job name/context offsets, decrypt-validated lua_State slots, `state_mode`, heartbeat timer/sequence fields and `.data` SSID GUID strings from live memory.
 - Publishes resolved layouts as atomic snapshots and retries structure/SSID discovery lazily from the violation watchdog.
+- Records recovered fields in `Layout::discovered_mask` (`resolver::src::*`) so profile fallbacks stay distinguishable from live-image discoveries; import discovery rejects bootstrap/small tables and falls back to the profile manifest when packed imports are absent.
 
 ### Module Loading and Trust
 
@@ -117,8 +118,9 @@ The emulator exports `run` and loads the module as a hidden image. The module ne
 - PE header and PEB hiding.
 - Foreign debug-register scrub (`DR1-DR3`, `DR6`) while preserving the stock `DR0`/`DR7` watchpoint.
 - Hidden module, helper thread, stack and section metadata.
-- Wrapped `Nt*` exports with inline ntdll stubs and trampolines.
-- Canonical direct-syscall stub discovery and redirection through relay pages.
+- Wrapped `Nt*` exports with inline ntdll stubs and trampolines, including compact 5-byte `E9 rel32` jumps to image-owned `.text` cave relays when slack is reachable (16-byte absolute fallback).
+- Canonical direct-syscall stub discovery and redirection through image-owned or hidden relay pages, plus a throttled raw-syscall surveillance pass over newly appearing executable regions.
+- Native unwind/stack hooks, path-by-handle leak fixes, and a continuous module watcher with executable-span hashing and WX detection.
 - Native introspection and handle/memory guards.
 - Registry, filesystem, directory-query and window stealth.
 - Multi-instance process/window hiding and singleton isolation.
@@ -310,9 +312,10 @@ With `stealth = true`, diagnostics stay in memory:
 
 ### Ntdll Inline Stubs and Direct-Syscall Stubs
 
-- Wrapped `Nt*`/`Zw*` exports are patched in `ntdll.dll` itself: a 16-byte prologue is replaced with an absolute jump to the wrapper, and the original prologue plus jump-back is kept in this image's `MEM_IMAGE` `.tramp` pool. Trampolines are built before any ntdll export is patched and the pool ends RX, avoiding persistent private RWX allocations.
+- Wrapped `Nt*`/`Zw*` exports are patched in `ntdll.dll` itself. When `ntdll.dll` `.text` has sufficient committed, executable, zero-filled slack beyond `VirtualSize`, each export gets a 5-byte `E9 rel32` jump to a 14-byte `FF 25` relay thunk in that slack (preserving the rest of the prologue). Otherwise the install falls back to the 16-byte absolute jump. The original prologue plus jump-back is kept in this image's `MEM_IMAGE` `.tramp` pool. Trampolines are built before any ntdll export is patched and the pool ends RX, avoiding persistent private RWX allocations.
 - Calls resolved through PEB/export walking, `LdrGetProcedureAddress`, or direct ntdll exports hit the same wrappers even when they bypass the host IAT and `GetProcAddress`.
-- Canonical direct-syscall stubs (`mov r10, rcx; mov eax, SSN; syscall; ret`) found in the host executable's code sections are rewritten in place to tail-jump through an RX relay page into the wrapper matching the SSN. The relay page is registered as hidden from process memory queries.
+- Canonical direct-syscall stubs (`mov r10, rcx; mov eax, SSN; syscall; ret`) found in the host executable's code sections are rewritten in place to tail-jump through an RX relay page into the wrapper matching the SSN. The relay prefers the image `.tramp` pool and falls back to a nearby hidden RX page.
+- Raw-syscall surveillance baselines committed executable regions and, once per second from the violation watchdog, scans newly appearing executable pages for canonical stubs. Matching SSNs are redirected through the relay when reachable and recorded as `DetKind::RawSyscall`; unreachable or unwrapped stubs are counted as skipped.
 - Page-protection changes use `PAGE_READWRITE` for non-executable pages and a transient `PAGE_EXECUTE_READWRITE` window for executable pages, restoring the original protection immediately; no page is left RWX.
 - `syscall` instructions assembled or generated at runtime, non-canonical stubs, and raw syscalls issued outside the host image remain outside user-mode interception reach.
 
@@ -519,9 +522,10 @@ Builds and runs `build/emulator_tests.exe`. The unit suite covers:
 - Service-table verification.
 - Violation snapshot logic.
 - Init scan behavior.
-- zstd payload decoding.
+- zstd payload decoding, including malformed frames, truncation and output-size limits.
 - Crypto helpers.
-- Module trust boundaries.
+- Module trust boundaries and memory hashing/permission checks.
+- Robustness and P2 hardening: malformed PE boot, invalid payload, multi-candidate resolver behavior, ntdll compact/full patch planning, `.text` cave validation, and synthetic RX-page raw-syscall surveillance.
 
 ### Profile and Artifact Validation
 
@@ -537,7 +541,14 @@ Requires Python 3 and `zstandard`. It validates:
 - Decompressed payload SHA-256 matches `PAYLOAD_RESTORE_SHA256`.
 - Payload unwind count matches `UNWIND_COUNT`.
 - Trap signature count is within the allowed limit.
-- Built `build/RobloxPlayerBeta.dll` contains the payload (minimum size check).
+- Built `build/RobloxPlayerBeta.dll` contains the payload (minimum size check), is an x64 PE and exports `run`.
+- Writes `build/artifacts.sha256` with per-artifact SHA-256 hashes for the DLL, `emu.ini`, `assets/payload.zst` and `include/profile.hpp`.
+
+```powershell
+python tools/release_smoke.py --manifest build/artifacts.sha256
+```
+
+Re-validates every manifest entry, the release DLL size/export/embedded payload, and required `emu.ini` sections. CI runs both scripts after every build, retarget and automated update before uploading or publishing artifacts.
 
 ---
 
@@ -589,7 +600,8 @@ emulator/
 ├─ tests/
 │  └─ test_main.cpp         Native unit test suite
 ├─ tools/
-│  ├─ validate.py           Profile/payload/DLL validation
+│  ├─ validate.py           Profile/payload/DLL validation + SHA manifest
+│  ├─ release_smoke.py       Release manifest and artifact smoke verification
 │  ├─ credoxy_update.py     Automated Credoxy/CDN artifact fetch
 │  ├─ make_payload.py       Payload compression
 │  ├─ gen_profile_cpp.py    Profile/version resource generation

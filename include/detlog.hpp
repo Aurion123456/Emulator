@@ -44,6 +44,7 @@ enum class DetKind : uint16_t {
     MetaAccess = 24,
     IdentityCheck = 25,
     ErrorLeak = 26,
+    RawSyscall = 27,
 };
 
 enum class DetVerdict : uint8_t {

@@ -45,12 +45,16 @@ jobs:
       - name: Validate Artifacts
         run: python tools/validate.py
 
+      - name: Release Smoke Test
+        run: python tools/release_smoke.py --manifest build/artifacts.sha256
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: RobloxPlayerBeta-${{ steps.ver.outputs.build }}
           path: |
             build/RobloxPlayerBeta.dll
+            build/artifacts.sha256
             emu.ini
 
       - name: Create GitHub Release
@@ -62,7 +66,9 @@ jobs:
           body: |
             - **Client Build:** `${{ steps.ver.outputs.build }}`
             - **Client Version:** `version-${{ steps.ver.outputs.version }}`
+            - **SHA-256 manifest:** `artifacts.sha256` (verified by release smoke test)
           files: |
             build/RobloxPlayerBeta.dll
+            build/artifacts.sha256
             emu.ini
           make_latest: true
