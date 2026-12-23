@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace module_trust {
 
@@ -17,16 +18,38 @@ namespace {
 
 constexpr size_t MAX_PATH_LEN = 512;
 constexpr uint32_t WATCH_INTERVAL_MS = 5000;
-constexpr uint32_t WATCH_TICKS = 720;
 
 std::atomic<uint32_t> g_claimed{0};
 std::atomic<HANDLE> g_stop{nullptr};
+
+struct CodeSpan {
+    uintptr_t base = 0;
+    size_t size = 0;
+    uint8_t digest[32]{};
+};
 
 struct WatchContext {
     HMODULE module = nullptr;
     wchar_t path[MAX_PATH_LEN]{};
     uint8_t digest[32]{};
+    size_t mem_size = 0;
+    bool mem_baseline = false;
+    std::vector<CodeSpan> code_spans;
+    bool reported_mem = false;
+    bool reported_perm = false;
 };
+
+bool readable_protect(DWORD protect) {
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
+           base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool writable_executable(DWORD protect) {
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+}
 
 HANDLE stop_event() {
     HANDLE existing = g_stop.load(std::memory_order_acquire);
@@ -56,7 +79,7 @@ DWORD WINAPI watcher(LPVOID param) {
     state::add_hidden_tid(GetCurrentThreadId());
     std::unique_ptr<WatchContext> ctx(static_cast<WatchContext*>(param));
     HANDLE stop = stop_event();
-    for (uint32_t tick = 0; tick < WATCH_TICKS; ++tick) {
+    for (;;) {
         if (stop && WaitForSingleObject(stop, WATCH_INTERVAL_MS) == WAIT_OBJECT_0) break;
         if (!stop) Sleep(WATCH_INTERVAL_MS);
         // The module is unlinked from the PEB and its header wiped after load,
@@ -75,11 +98,77 @@ DWORD WINAPI watcher(LPVOID param) {
             detlog::fatal("module pin changed on disk");
             break;
         }
+
+        if (ctx->mem_baseline && !ctx->reported_mem) {
+            for (const auto& span : ctx->code_spans) {
+                uint8_t mem_now[32]{};
+                if (hash_module_memory(span.base, span.size, mem_now) &&
+                    std::memcmp(mem_now, span.digest, 32) != 0) {
+                    ctx->reported_mem = true;
+                    detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen,
+                                detlog::DetVerdict::Suspicious, span.base, span.size, 0, 0, 0);
+                    detlog::fatal("module executable memory hash changed");
+                    break;
+                }
+            }
+        }
+
+        if (ctx->mem_size != 0 && !module_permissions_clean(reinterpret_cast<uintptr_t>(ctx->module), ctx->mem_size) &&
+            !ctx->reported_perm) {
+            ctx->reported_perm = true;
+            detlog::det(detlog::DetSource::Emulator, detlog::DetKind::SelfSeen, detlog::DetVerdict::Suspicious,
+                        reinterpret_cast<uintptr_t>(ctx->module), 0, 0, 0, 0);
+            detlog::fatal("module memory has writable-executable pages");
+        }
     }
     return 0;
 }
 
 } // namespace
+
+bool hash_module_memory(uintptr_t base, size_t size, uint8_t out[32]) {
+    if (base == 0 || size == 0 || !out || size > (1ull << 30)) return false;
+    if (base > UINTPTR_MAX - size) return false;
+    const uintptr_t end = base + size;
+    std::vector<uint8_t> bytes;
+    bytes.reserve(size);
+    uintptr_t cur = base;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        const uintptr_t rb = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t re = rb + mbi.RegionSize;
+        if (re <= cur) return false;
+        const uintptr_t next = re < end ? re : end;
+        const size_t take = static_cast<size_t>(next - cur);
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
+            readable_protect(mbi.Protect)) {
+            const size_t old = bytes.size();
+            bytes.resize(old + take);
+            std::memcpy(bytes.data() + old, reinterpret_cast<const void*>(cur), take);
+        }
+        cur = next;
+    }
+    if (bytes.empty()) return false;
+    return crypto::sha256(bytes.data(), bytes.size(), out);
+}
+
+bool module_permissions_clean(uintptr_t base, size_t size) {
+    if (base == 0 || size == 0 || base > UINTPTR_MAX - size) return false;
+    const uintptr_t end = base + size;
+    uintptr_t cur = base;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        const uintptr_t rb = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0) return false;
+        const uintptr_t re = rb + mbi.RegionSize;
+        if (re <= cur) return false;
+        if (mbi.State == MEM_COMMIT && writable_executable(mbi.Protect)) return false;
+        cur = re < end ? re : end;
+    }
+    return true;
+}
 
 bool parse_pins(const wchar_t* text, size_t len, uint8_t (*out)[32], size_t cap, size_t& count) {
     count = 0;
@@ -174,6 +263,28 @@ void watch(void* module, const wchar_t* path) {
         detlog::fatal("module watcher initial hash failed");
         delete ctx;
         return;
+    }
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(mod);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<uintptr_t>(mod) +
+                                                                       dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.SizeOfImage > 0x1000) {
+                ctx->mem_size = nt->OptionalHeader.SizeOfImage;
+                const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+                    if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+                    size_t span = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+                    if (span == 0 || sec->VirtualAddress >= ctx->mem_size) continue;
+                    if (span > ctx->mem_size - sec->VirtualAddress) span = ctx->mem_size - sec->VirtualAddress;
+                    CodeSpan cs{};
+                    cs.base = reinterpret_cast<uintptr_t>(mod) + sec->VirtualAddress;
+                    cs.size = span;
+                    if (hash_module_memory(cs.base, cs.size, cs.digest)) ctx->code_spans.push_back(cs);
+                }
+                ctx->mem_baseline = !ctx->code_spans.empty();
+            }
+        }
     }
 
     DWORD tid = 0;

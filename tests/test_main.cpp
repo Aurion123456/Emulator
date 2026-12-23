@@ -308,6 +308,14 @@ void test_probes() {
     CHECK(probes::wrapper_for("K32EnumProcessModulesEx") != 0);
     CHECK(probes::wrapper_for("NtQueryInformationThread") != 0);
     CHECK(probes::wrapper_for("RtlCaptureStackBackTrace") != 0);
+    CHECK(probes::wrapper_for("CaptureStackBackTrace") != 0);
+    CHECK(probes::wrapper_for("RtlWalkFrameChain") != 0);
+    CHECK(probes::wrapper_for("RtlVirtualUnwind") != 0);
+    CHECK(probes::wrapper_for("GetFinalPathNameByHandleW") != 0);
+    CHECK(probes::wrapper_for("GetFinalPathNameByHandleA") != 0);
+    CHECK(probes::wrapper_for("GetFileInformationByHandleEx") != 0);
+    CHECK(probes::wrapper_for("NtQueryInformationFile") != 0);
+    CHECK(probes::wrapper_for("ZwQueryInformationFile") != 0);
     CHECK(probes::wrapper_for("NtOpenSection") != 0);
     CHECK(probes::wrapper_for("RtlPcToFileHeader") != 0);
     CHECK(probes::wrapper_for("CreateEventA") != 0);
@@ -1108,6 +1116,24 @@ void test_module_trust() {
     CHECK(count == 2);
     CHECK(pins[0][0] == 0xAA && pins[1][0] == 0xBB);
     CHECK(!module_trust::parse_pins(L"abc", 3, pins, module_trust::MAX_SLOTS, count));
+
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    std::memset(mem, 0x5A, 0x3000);
+    uint8_t h1[32]{}, h2[32]{};
+    CHECK(module_trust::hash_module_memory(reinterpret_cast<uintptr_t>(mem), 0x3000, h1));
+    CHECK(module_trust::hash_module_memory(reinterpret_cast<uintptr_t>(mem), 0x3000, h2));
+    CHECK(std::memcmp(h1, h2, 32) == 0);
+    mem[0x1234] ^= 0xFF;
+    CHECK(module_trust::hash_module_memory(reinterpret_cast<uintptr_t>(mem), 0x3000, h2));
+    CHECK(std::memcmp(h1, h2, 32) != 0);
+    CHECK(module_trust::module_permissions_clean(reinterpret_cast<uintptr_t>(mem), 0x3000));
+    DWORD old = 0;
+    CHECK(VirtualProtect(mem + 0x1000, 0x1000, PAGE_EXECUTE_READWRITE, &old));
+    CHECK(!module_trust::module_permissions_clean(reinterpret_cast<uintptr_t>(mem), 0x3000));
+    CHECK(VirtualProtect(mem + 0x1000, 0x1000, old, &old));
+    CHECK(module_trust::module_permissions_clean(reinterpret_cast<uintptr_t>(mem), 0x3000));
+    VirtualFree(mem, 0, MEM_RELEASE);
     ++g_pass;
 }
 

@@ -25,4 +25,8 @@ void stop();
 // Test surface for the pin text parser.
 bool parse_pins(const wchar_t* text, size_t len, uint8_t (*out)[32], size_t cap, size_t& count);
 
+// Memory integrity helpers used by the watcher and covered by unit tests.
+bool hash_module_memory(uintptr_t base, size_t size, uint8_t out[32]);
+bool module_permissions_clean(uintptr_t base, size_t size);
+
 } // namespace module_trust

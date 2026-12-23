@@ -120,6 +120,13 @@ using SymFuncTblFn = PVOID(WINAPI*)(HANDLE, DWORD64);
 using SymLineFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD, PVOID);
 using SymSymFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PVOID);
 using StackWalk64Fn = BOOL(WINAPI*)(DWORD, HANDLE, HANDLE, PVOID, PVOID, PVOID, PVOID, PVOID, PVOID);
+using RtlVirtualUnwindFn = PVOID(NTAPI*)(ULONG, DWORD64, DWORD64, PRUNTIME_FUNCTION, PCONTEXT, PVOID*, PDWORD64,
+                                        PKNONVOLATILE_CONTEXT_POINTERS);
+using RtlWalkFrameChainFn = ULONG(NTAPI*)(PVOID*, ULONG, ULONG);
+using FinalPathWFn = DWORD(WINAPI*)(HANDLE, LPWSTR, DWORD, DWORD);
+using FinalPathAFn = DWORD(WINAPI*)(HANDLE, LPSTR, DWORD, DWORD);
+using FileInfoByHandleFn = BOOL(WINAPI*)(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
+using NtQueryInformationFileFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, ULONG, ULONG);
 using GetThreadDescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
 using LoadLibAFn = HMODULE(WINAPI*)(LPCSTR);
 using LoadLibWFn = HMODULE(WINAPI*)(LPCWSTR);
@@ -323,6 +330,12 @@ std::atomic<void*> g_create_file_a{nullptr};
 std::atomic<void*> g_create_file2{nullptr};
 std::atomic<void*> g_nt_querydir{nullptr};
 std::atomic<void*> g_nt_querydir_ex{nullptr};
+std::atomic<void*> g_rtl_vunwind{nullptr};
+std::atomic<void*> g_rtl_walk_frames{nullptr};
+std::atomic<void*> g_final_path_w{nullptr};
+std::atomic<void*> g_final_path_a{nullptr};
+std::atomic<void*> g_file_info_handle{nullptr};
+std::atomic<void*> g_nt_qif{nullptr};
 
 uint64_t dr_watch_target();
 
@@ -898,6 +911,42 @@ PVOID WINAPI pc_to_file_header(PVOID pc, PVOID* base_out) {
     }
     auto fn = reinterpret_cast<PcToFileHdrFn>(g_pctofh.load(std::memory_order_acquire));
     return fn ? fn(pc, base_out) : nullptr;
+}
+
+ULONG WINAPI walk_frame_chain(PVOID* callers, ULONG count, ULONG flags) {
+    auto fn = reinterpret_cast<RtlWalkFrameChainFn>(g_rtl_walk_frames.load(std::memory_order_acquire));
+    ULONG n = fn ? fn(callers, count, flags) : 0;
+    if (config::stealth() && callers && n != 0) {
+        ULONG out = 0;
+        for (ULONG i = 0; i < n && i < count; ++i) {
+            if (!is_hidden_addr(reinterpret_cast<uintptr_t>(callers[i]))) callers[out++] = callers[i];
+        }
+        for (ULONG i = out; i < n && i < count; ++i) callers[i] = nullptr;
+        if (out != n) {
+            detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::StackWalk, detlog::DetVerdict::Suspicious,
+                        EMU_RETURN_ADDRESS(), n, out, 0, 0);
+        }
+        n = out;
+    }
+    return n;
+}
+
+PVOID WINAPI rtl_virtual_unwind(ULONG handler_type, DWORD64 image_base, DWORD64 control_pc,
+                                PRUNTIME_FUNCTION fn_entry, PCONTEXT context, PVOID* handler_data,
+                                PDWORD64 establisher_frame, PKNONVOLATILE_CONTEXT_POINTERS ctx_ptrs) {
+    if (config::stealth() && is_hidden_addr(static_cast<uintptr_t>(control_pc))) {
+        if (handler_data) *handler_data = nullptr;
+        if (establisher_frame) *establisher_frame = 0;
+        if (context) context->Rip = 0;
+        (void)ctx_ptrs;
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::StackWalk, detlog::DetVerdict::Suspicious,
+                    EMU_RETURN_ADDRESS(), control_pc, 0, 0, 0);
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<RtlVirtualUnwindFn>(g_rtl_vunwind.load(std::memory_order_acquire));
+    return fn ? fn(handler_type, image_base, control_pc, fn_entry, context, handler_data, establisher_frame,
+                   ctx_ptrs)
+              : nullptr;
 }
 
 bool ends_with_ci_a(const char* s, const char* suffix) {
@@ -1899,6 +1948,76 @@ bool hidden_file_w(const wchar_t* path) {
     return config::stealth() && path && self_name_w(path);
 }
 
+DWORD WINAPI final_path_w(HANDLE file, LPWSTR out, DWORD cch, DWORD flags) {
+    auto fn = reinterpret_cast<FinalPathWFn>(g_final_path_w.load(std::memory_order_acquire));
+    DWORD r = fn ? fn(file, out, cch, flags) : 0;
+    if (r > 0 && out && cch > 0 && hidden_file_w(out)) {
+        out[0] = L'\0';
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HandleQuery, detlog::DetVerdict::Suspicious,
+                    EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(file), flags, 0, 0);
+        return 0;
+    }
+    return r;
+}
+
+DWORD WINAPI final_path_a(HANDLE file, LPSTR out, DWORD cch, DWORD flags) {
+    auto fn = reinterpret_cast<FinalPathAFn>(g_final_path_a.load(std::memory_order_acquire));
+    DWORD r = fn ? fn(file, out, cch, flags) : 0;
+    if (r > 0 && out && cch > 0 && config::stealth() && self_name_a(out)) {
+        out[0] = '\0';
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HandleQuery, detlog::DetVerdict::Suspicious,
+                    EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(file), flags, 0, 0);
+        return 0;
+    }
+    return r;
+}
+
+bool redact_file_name_w(PVOID info, ULONG len) {
+    if (!config::stealth() || !info || len < sizeof(ULONG)) return false;
+    auto* bytes = static_cast<uint8_t*>(info);
+    uint32_t name_bytes = 0;
+    std::memcpy(&name_bytes, bytes, sizeof(name_bytes));
+    if (name_bytes == 0 || name_bytes > len - sizeof(ULONG) || (name_bytes & 1u) != 0) return false;
+    wchar_t name[260]{};
+    const size_t chars = name_bytes / 2;
+    if (chars >= 260) return false;
+    std::memcpy(name, bytes + sizeof(ULONG), name_bytes);
+    name[chars] = L'\0';
+    if (!hidden_file_w(name)) return false;
+    uint32_t zero = sizeof(ULONG);
+    std::memcpy(bytes, &zero, sizeof(zero));
+    std::memset(bytes + sizeof(ULONG), 0, name_bytes);
+    return true;
+}
+
+BOOL WINAPI file_info_by_handle(HANDLE file, FILE_INFO_BY_HANDLE_CLASS cls, LPVOID info, DWORD size) {
+    auto fn = reinterpret_cast<FileInfoByHandleFn>(g_file_info_handle.load(std::memory_order_acquire));
+    BOOL r = fn ? fn(file, cls, info, size) : FALSE;
+    if (r && cls == FileNameInfo && redact_file_name_w(info, size)) {
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HandleQuery, detlog::DetVerdict::Suspicious,
+                    EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(file), static_cast<uint64_t>(cls), 0, 0);
+    }
+    return r;
+}
+
+NTSTATUS WINAPI nt_query_info_file(HANDLE file, PVOID iosb, PVOID info, ULONG len, ULONG cls) {
+    auto fn = reinterpret_cast<NtQueryInformationFileFn>(g_nt_qif.load(std::memory_order_acquire));
+    NTSTATUS st = fn ? fn(file, iosb, info, len, cls) : static_cast<NTSTATUS>(0xC0000001L);
+    if (st >= 0 && (cls == 9 || cls == 48) && redact_file_name_w(info, len)) {
+        if (iosb) {
+            auto* ios = static_cast<IoStatusBlock*>(iosb);
+            ios->Status = static_cast<NTSTATUS>(0xC0000034L);
+            ios->Information = 0;
+        }
+        detlog::det(detlog::DetSource::Hyperion, detlog::DetKind::HandleQuery, detlog::DetVerdict::Suspicious,
+                    EMU_RETURN_ADDRESS(), reinterpret_cast<uintptr_t>(file), static_cast<uint64_t>(cls), 0, 0);
+        return static_cast<NTSTATUS>(0xC0000034L);
+    }
+    return st;
+}
+
 bool hidden_file_a(const char* path) {
     return config::stealth() && path && self_name_a(path);
 }
@@ -2607,29 +2726,49 @@ size_t install_raw_syscall_guard(uint8_t* base) {
     const auto* nt = win::nt_headers(base);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
 
-    uint8_t* relay = alloc_relay_page_near(reinterpret_cast<uintptr_t>(base), 0x1000);
-    if (!relay) return 0;
-    std::memset(relay, 0x90, 0x1000);
+    const size_t relay_size = ((ssn_count * 16) + 15u) & ~size_t(15u);
+    uint8_t relay_code[NT_SSN_CAP * 16];
+    std::memset(relay_code, 0x90, sizeof(relay_code));
     for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) {
-        uint8_t* thunk = relay + i * 16;
+        uint8_t* thunk = relay_code + i * 16;
         uint64_t wrap = reinterpret_cast<uint64_t>(g_nt_ssn[i].wrap);
         thunk[0] = 0x48; // mov rax, imm64
         thunk[1] = 0xB8;
         std::memcpy(thunk + 2, &wrap, sizeof(wrap));
         thunk[10] = 0xFF; // jmp rax
         thunk[11] = 0xE0;
-        thunk[12] = 0x90;
-        thunk[13] = 0x90;
-        thunk[14] = 0x90;
-        thunk[15] = 0x90;
-        g_nt_ssn[i].relay = thunk;
     }
-    DWORD relay_old = 0;
-    if (!VirtualProtect(relay, 0x1000, PAGE_EXECUTE_READ, &relay_old)) {
-        VirtualFree(relay, 0, MEM_RELEASE);
-        return 0;
+
+    // Prefer the module-owned .tramp section (MEM_IMAGE) for the relay thunks.
+    // The 32-bit rel32 patch from the client stub only reaches it when both
+    // images sit in the same +/-2GB window; otherwise fall back to a nearby
+    // private RX relay page.
+    uint8_t* relay = nullptr;
+    bool relay_private = false;
+    void* image_relay = hooks::alloc_image_code(relay_code, relay_size);
+    if (image_relay) {
+        const uintptr_t ir = reinterpret_cast<uintptr_t>(image_relay);
+        const uintptr_t dist = ir > reinterpret_cast<uintptr_t>(base)
+                                   ? ir - reinterpret_cast<uintptr_t>(base)
+                                   : reinterpret_cast<uintptr_t>(base) - ir;
+        if (dist < 0x70000000ull) relay = static_cast<uint8_t*>(image_relay);
     }
-    FlushInstructionCache(GetCurrentProcess(), relay, 0x1000);
+    if (!relay) {
+        relay = alloc_relay_page_near(reinterpret_cast<uintptr_t>(base), 0x1000);
+        if (!relay) return 0;
+        relay_private = true;
+        std::memset(relay, 0x90, 0x1000);
+        std::memcpy(relay, relay_code, relay_size);
+        DWORD relay_old = 0;
+        if (!VirtualProtect(relay, 0x1000, PAGE_EXECUTE_READ, &relay_old)) {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return 0;
+        }
+        FlushInstructionCache(GetCurrentProcess(), relay, 0x1000);
+    }
+    for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) {
+        g_nt_ssn[i].relay = relay + i * 16;
+    }
 
     size_t patched = 0;
     const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
@@ -2672,12 +2811,16 @@ size_t install_raw_syscall_guard(uint8_t* base) {
     }
     if (patched == 0) {
         for (size_t i = 0; i < ssn_count && i < NT_SSN_CAP; ++i) g_nt_ssn[i].relay = nullptr;
-        VirtualFree(relay, 0, MEM_RELEASE);
+        if (relay_private) VirtualFree(relay, 0, MEM_RELEASE);
         return 0;
     }
-    // A private RX page near the image is exactly what an RX memory scanner
-    // looks for; hide it from the process's own virtual-memory queries too.
-    state::add_hidden_region(reinterpret_cast<uintptr_t>(relay), 0x1000);
+    // The private fallback page is hidden from virtual-memory queries; the
+    // module-owned relay lives inside the image hidden by hide_module.
+    if (relay_private) {
+        state::add_hidden_region(reinterpret_cast<uintptr_t>(relay), 0x1000);
+    } else {
+        state::add_hidden_region(reinterpret_cast<uintptr_t>(relay), relay_size);
+    }
     return patched;
 }
 
@@ -2747,6 +2890,8 @@ bool hook(const char* name, void* real, void** out) {
         {"OpenProcess", g_open, reinterpret_cast<void*>(&open_proc)},
         {"RtlLookupFunctionEntry", g_lookup, reinterpret_cast<void*>(&lookup)},
         {"RtlPcToFileHeader", g_pctofh, reinterpret_cast<void*>(&pc_to_file_header)},
+        {"RtlVirtualUnwind", g_rtl_vunwind, reinterpret_cast<void*>(&rtl_virtual_unwind)},
+        {"RtlWalkFrameChain", g_rtl_walk_frames, reinterpret_cast<void*>(&walk_frame_chain)},
         {"CreateEventA", g_create_ev_a, reinterpret_cast<void*>(&create_event_a)},
         {"CreateEventW", g_create_ev_w, reinterpret_cast<void*>(&create_event_w)},
         {"CreateMutexA", g_create_mtx_a, reinterpret_cast<void*>(&create_mutex_a)},
@@ -2802,6 +2947,12 @@ bool hook(const char* name, void* real, void** out) {
         {"NtQueryDirectoryFileEx", g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"ZwQueryDirectoryFileEx", g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"RtlCaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
+        {"CaptureStackBackTrace", g_capbt, reinterpret_cast<void*>(&cap_bt)},
+        {"GetFinalPathNameByHandleW", g_final_path_w, reinterpret_cast<void*>(&final_path_w)},
+        {"GetFinalPathNameByHandleA", g_final_path_a, reinterpret_cast<void*>(&final_path_a)},
+        {"GetFileInformationByHandleEx", g_file_info_handle, reinterpret_cast<void*>(&file_info_by_handle)},
+        {"NtQueryInformationFile", g_nt_qif, reinterpret_cast<void*>(&nt_query_info_file)},
+        {"ZwQueryInformationFile", g_nt_qif, reinterpret_cast<void*>(&nt_query_info_file)},
         {"GetTickCount64", g_tick, reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", g_qpc, reinterpret_cast<void*>(&qpc)},
         {"QueryUnbiasedInterruptTime", g_unbiased, reinterpret_cast<void*>(&unbiased_time)},
@@ -2937,6 +3088,8 @@ uintptr_t wrapper_for(const char* symbol) {
         {"OpenProcess", reinterpret_cast<void*>(&open_proc)},
         {"RtlLookupFunctionEntry", reinterpret_cast<void*>(&lookup)},
         {"RtlPcToFileHeader", reinterpret_cast<void*>(&pc_to_file_header)},
+        {"RtlVirtualUnwind", reinterpret_cast<void*>(&rtl_virtual_unwind)},
+        {"RtlWalkFrameChain", reinterpret_cast<void*>(&walk_frame_chain)},
         {"CreateEventA", reinterpret_cast<void*>(&create_event_a)},
         {"CreateEventW", reinterpret_cast<void*>(&create_event_w)},
         {"CreateMutexA", reinterpret_cast<void*>(&create_mutex_a)},
@@ -2992,6 +3145,12 @@ uintptr_t wrapper_for(const char* symbol) {
         {"NtQueryDirectoryFileEx", reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"ZwQueryDirectoryFileEx", reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"RtlCaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
+        {"CaptureStackBackTrace", reinterpret_cast<void*>(&cap_bt)},
+        {"GetFinalPathNameByHandleW", reinterpret_cast<void*>(&final_path_w)},
+        {"GetFinalPathNameByHandleA", reinterpret_cast<void*>(&final_path_a)},
+        {"GetFileInformationByHandleEx", reinterpret_cast<void*>(&file_info_by_handle)},
+        {"NtQueryInformationFile", reinterpret_cast<void*>(&nt_query_info_file)},
+        {"ZwQueryInformationFile", reinterpret_cast<void*>(&nt_query_info_file)},
         {"GetTickCount64", reinterpret_cast<void*>(&tick)},
         {"QueryPerformanceCounter", reinterpret_cast<void*>(&qpc)},
         {"QueryUnbiasedInterruptTime", reinterpret_cast<void*>(&unbiased_time)},
