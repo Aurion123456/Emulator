@@ -47,9 +47,12 @@ bool committed(uintptr_t addr, size_t size) {
         return false;
     }
     if (mbi.State != MEM_COMMIT || mbi.RegionSize == 0) return false;
+    // A guard page is still MEM_COMMIT; touching it raises STATUS_GUARD_PAGE_VIOLATION,
+    // which is not an access violation our handlers expect.
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
     uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     uintptr_t end = start + mbi.RegionSize;
-    return addr >= start && (addr + size) >= addr && (addr + size) <= end && mbi.Protect != PAGE_NOACCESS;
+    return addr >= start && (addr + size) >= addr && (addr + size) <= end;
 }
 
 bool read_bytes(uintptr_t addr, void* out, size_t size) {

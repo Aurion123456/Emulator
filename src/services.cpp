@@ -208,7 +208,7 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
         cx->Rip != 0) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(cx->Rip), &mbi, sizeof(mbi)) == sizeof(mbi) &&
-            mbi.State == MEM_COMMIT && mbi.Protect != PAGE_NOACCESS) {
+            mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0) {
             const auto* ip = reinterpret_cast<const uint8_t*>(cx->Rip);
             if (ip[0] == 0x0F && ip[1] == 0x01 && (ip[2] == 0xC1 || ip[2] == 0xD9)) {
                 cx->Rax = 0;
