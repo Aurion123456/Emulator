@@ -578,7 +578,7 @@ def parse_decrypted_exe(exe_path: Path, live_path: Path | None) -> dict:
     )
     tls3 = find_unique(re.escape(bytes.fromhex("85D2740583FA037505E9")) + b".{4}" + re.escape(bytes.fromhex("C3CC")), "TLS3")
 
-    mux_ms = list(re.finditer(re.escape(bytes.fromhex("E8")) + b".{4}" + re.escape(bytes.fromhex("488B05")) + b".{4}" + re.escape(bytes.fromhex("4889842418020000")), text, re.S))
+    mux_ms = list(re.finditer(re.escape(bytes.fromhex("E8")) + b".{4}" + re.escape(bytes.fromhex("488B05")) + b".{4}" + re.escape(bytes.fromhex("48898424")), text, re.S))
     mux_rva = 0
     if len(mux_ms) == 1:
         mux_off = mux_ms[0].start() + 5

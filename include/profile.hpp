@@ -8,8 +8,8 @@ namespace profile {
 
 inline constexpr const char* CLIENT_VERSION = "52ce6b53b208434f";
 inline constexpr const char* CLIENT_BUILD = "0.751.0.7511605";
-inline constexpr const char* SOURCE_SHA256 = "9f0cc3e6c190656395700eedf7d548692d3c2b4d7dacc37d15640c138c6f30d6";
-inline constexpr const char* TRAP_PAYLOAD_SHA256 = "9f0cc3e6c190656395700eedf7d548692d3c2b4d7dacc37d15640c138c6f30d6";
+inline constexpr const char* SOURCE_SHA256 = "18e6bc66e32354579b581714f880dde60b5096744c96a948143fb32404064491";
+inline constexpr const char* TRAP_PAYLOAD_SHA256 = "18e6bc66e32354579b581714f880dde60b5096744c96a948143fb32404064491";
 inline constexpr const char* PAYLOAD_RESTORE_SHA256 = "0024eea2cd393a142062d403d18d852c8c9e9b9902ff6716a539020f76d47e6f";
 inline constexpr const char* PAYLOAD_ARCHIVE = "payload.zst";
 
@@ -21,8 +21,8 @@ inline constexpr bool ORIGINAL_HOST_HEADERS_VERIFIED = false;
 inline constexpr bool RUNTIME_VERIFIED = false;
 
 inline constexpr uint32_t DECRYPTED_IMAGE_SIZE = 0x0997E000;
-inline constexpr uint32_t IMAGE_SIZE = 0x09975000;
-inline constexpr uint32_t ORIGINAL_ENTRY = 0x09973004;
+inline constexpr uint32_t IMAGE_SIZE = 0x0997E000;
+inline constexpr uint32_t ORIGINAL_ENTRY = 0x064F5120;
 inline constexpr uint32_t IMAGE_TIMESTAMP = 0xF5611AE4;
 inline constexpr uint32_t TEXT_RVA = 0x00001000;
 inline constexpr uint32_t TEXT_MAP = 0x06939000;
@@ -33,7 +33,7 @@ inline constexpr uint32_t UNWIND_COUNT = 0x00042CB7;
 inline constexpr uint32_t LUA_RVA = 0x02019310;
 inline constexpr uint32_t PNG_RVA = 0x04E33242;
 inline constexpr uint32_t IDENTITY_RVA = 0x0390B750;
-inline constexpr uint32_t MUX_RVA = 0x00000000;
+inline constexpr uint32_t MUX_RVA = 0x08B018E8;
 inline constexpr uint32_t PROXY_RVA = 0x00000000;
 inline constexpr uint32_t RAW_TASKSCHEDULER = 0x0939D9D8;
 inline constexpr uint32_t HEARTBEAT_NAME = 0x00000000;
@@ -50,7 +50,7 @@ inline constexpr uint32_t GETPROC_RVA = 0x0693BCB0;
 inline constexpr uint64_t PAYLOAD_COUNT = static_cast<uint64_t>(UNWIND_COUNT);
 
 inline constexpr uint32_t TLS_RVAS[4] = { 0x00751CA0, 0x064F4920, 0x064F4D70, 0x00751CB0 };
-inline constexpr uint8_t TEXT_HEAD[32] = { 0x5B, 0x09, 0x0F, 0x75, 0x78, 0x09, 0x24, 0xF4, 0xD1, 0x1F, 0xAD, 0xD4, 0x0E, 0xC9, 0x16, 0x84, 0x9F, 0x64, 0x06, 0x23, 0x66, 0x53, 0xE1, 0x69, 0x89, 0x09, 0xD2, 0x48, 0x07, 0x25, 0x31, 0x07 };
+inline constexpr uint8_t TEXT_HEAD[32] = { 0x49, 0x89, 0xC0, 0x48, 0x8B, 0x4C, 0x24, 0x20, 0x48, 0x8B, 0x54, 0x24, 0x28, 0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x31, 0xED, 0xE8, 0x0F, 0x00, 0x00 };
 inline constexpr uint8_t PNG_EXPECTED[7] = { 0x44, 0x8B, 0x6D, 0xAF, 0x45, 0x0B, 0xEA };
 inline constexpr uint8_t PNG_REPLACEMENT[7] = { 0x41, 0xBD, 0x07, 0x00, 0x00, 0x00, 0x90 };
 inline constexpr uint8_t LUA_EXPECTED[10] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xDA, 0x48 };
